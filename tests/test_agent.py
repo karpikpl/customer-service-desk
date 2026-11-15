@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -17,6 +18,49 @@ from service_desk.tools import ToolContext, build_tools
 from .test_config import settings_values
 
 
+async def test_cancellation_aborts_and_disconnects_the_copilot_session(
+    monkeypatch, tmp_path, snow, memory, principal
+):
+    from service_desk.config import Settings
+
+    monkeypatch.setattr("service_desk.agent.Path.home", lambda: tmp_path)
+    session = Mock()
+    session.abort = AsyncMock()
+    session.disconnect = AsyncMock()
+    unsubscribe = Mock()
+    session.on.return_value = unsubscribe
+    started = asyncio.Event()
+
+    async def send(_prompt):
+        started.set()
+
+    session.send = send
+    client = Mock()
+    client.start = AsyncMock()
+    client.stop = AsyncMock()
+    client.list_sessions = AsyncMock(return_value=[])
+    client.create_session = AsyncMock(return_value=session)
+    monkeypatch.setattr("service_desk.agent.CopilotClient", lambda **kwargs: client)
+    agent = DeskAgent(Settings(**settings_values()), Mock())
+    catalog = Mock()
+    catalog.list_skills = AsyncMock(return_value=[])
+    view = snow.read_only_view()
+    context = ToolContext(principal, view, memory, Actions(view, memory), catalog, "call")
+
+    async def consume():
+        return [event async for event in agent.ask(context, "My incidents")]
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(started.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    session.abort.assert_awaited_once()
+    session.disconnect.assert_awaited_once()
+    unsubscribe.assert_called_once()
+    await agent.close()
+
+
 async def test_agent_allows_only_explicit_custom_tools_and_rebinds_each_turn(
     monkeypatch, tmp_path, snow, memory, principal
 ):
@@ -32,11 +76,14 @@ async def test_agent_allows_only_explicit_custom_tools_and_rebinds_each_turn(
 
     async def send(_prompt):
         for kind, content in (
+            (SessionEventType.TOOL_EXECUTION_START, "list_my_incidents"),
             (SessionEventType.ASSISTANT_MESSAGE_DELTA, "Your incidents"),
             (SessionEventType.SESSION_IDLE, ""),
         ):
             session.callback(
-                SimpleNamespace(type=kind, data=SimpleNamespace(delta_content=content))
+                SimpleNamespace(
+                    type=kind, data=SimpleNamespace(delta_content=content, tool_name=content)
+                )
             )
 
     session.send = send
@@ -59,6 +106,7 @@ async def test_agent_allows_only_explicit_custom_tools_and_rebinds_each_turn(
     )
     context = ToolContext(principal, snow, memory, Actions(snow, memory), catalog, "first-call")
     output = [value async for value in agent.ask(context, "My incidents")]
+    assert ("progress", "Checking your incidents...") in output
     assert output[-1] == ("final", "Your incidents")
     options = client.create_session.call_args.kwargs
     names = [tool.name for tool in options["tools"]]
@@ -129,7 +177,7 @@ async def test_pinned_skill_survives_new_tool_context_and_toolbox_outage(snow, m
     context = ToolContext(principal, snow, memory, Actions(snow, memory), catalog, "call")
     await context.save_case(
         CaseProgress(
-            skill_name="printer-troubleshooting",
+            skill_name="general-support",
             skill_digest="old-digest",
             skill_content="Approved old procedure",
             summary="Test page failed",
@@ -137,13 +185,16 @@ async def test_pinned_skill_survives_new_tool_context_and_toolbox_outage(snow, m
     )
     restarted = ToolContext(principal, snow, memory, Actions(snow, memory), catalog, "new-call")
     load = next(tool for tool in build_tools(restarted) if tool.name == "load_case_skill")
-    result = await load.handler(ToolInvocation(arguments={"name": "printer-troubleshooting"}))
+    result = await load.handler(ToolInvocation(arguments={"name": "general-support"}))
     assert result.result_type == "success"
     assert "Approved old procedure" in result.text_result_for_llm
     catalog.load_skill.assert_not_awaited()
 
 
-@pytest.mark.parametrize("interaction", ["options", "information", "missing", "knowledge"])
+@pytest.mark.parametrize(
+    "interaction",
+    ["options", "information", "missing", "knowledge", "outcome", "imperative", "empty", "card"],
+)
 async def test_unrendered_question_gets_one_bounded_card_repair(
     monkeypatch, tmp_path, snow, memory, principal, requests, interaction
 ):
@@ -163,19 +214,31 @@ async def test_unrendered_question_gets_one_bounded_card_repair(
     monkeypatch.setattr("service_desk.agent.CopilotClient", lambda **kwargs: client)
     catalog = Mock(list_skills=AsyncMock(return_value=[]))
     context = ToolContext(principal, snow, memory, Actions(snow, memory), catalog, "call")
-    context.knowledge_searched = interaction == "knowledge"
+    context.knowledge_searched = interaction in ("knowledge", "imperative")
+    if interaction == "outcome":
+        await context.save_case(
+            CaseProgress(skill_name="general-support", knowledge_status="available")
+        )
     prompts = []
     question = (
-        "What error do you see?"
+        "Please try a non-sensitive print. Use the buttons to tell me the result."
+        if interaction == "outcome"
+        else "Tell me what your job shows after you try (exact words)."
+        if interaction == "imperative"
+        else ""
+        if interaction == "empty"
+        else "Use the card below to continue."
+        if interaction == "card"
+        else "What error do you see?"
         if interaction == "information"
         else "Would you like local or remote checks?"
     )
 
     async def send(prompt):
         prompts.append(prompt)
-        if len(prompts) == 2 and interaction in ("options", "information"):
+        if len(prompts) == 2 and interaction != "missing":
             tools = client.create_session.call_args.kwargs["tools"]
-            if interaction == "options":
+            if interaction in ("options", "knowledge"):
                 name = "show_case_options"
                 arguments = {
                     "title": "Printing",
@@ -190,9 +253,13 @@ async def test_unrendered_question_gets_one_bounded_card_repair(
                 name = "show_case_step"
                 arguments = {
                     "title": "Printing",
-                    "step": question,
+                    "step": (
+                        "Please try a non-sensitive print."
+                        if interaction == "outcome"
+                        else question or "What does your document show now?"
+                    ),
                     "summary": "Printing error",
-                    "interaction": "information",
+                    "interaction": "outcome" if interaction == "outcome" else "information",
                 }
             result = await next(tool for tool in tools if tool.name == name).handler(
                 ToolInvocation(arguments=arguments)
@@ -218,8 +285,8 @@ async def test_unrendered_question_gets_one_bounded_card_repair(
             assert context.outbox == []
         else:
             _ = [item async for item in agent.ask(context, "Help with printing")]
-            assert len(context.outbox) == (0 if interaction == "knowledge" else 1)
-        assert len(prompts) == (1 if interaction == "knowledge" else 2)
+            assert len(context.outbox) == 1
+        assert len(prompts) == 2
         if len(prompts) == 2:
             assert "show_case_options" in prompts[1]
             assert "interaction=information" in prompts[1]
@@ -295,6 +362,75 @@ async def test_case_step_requires_skill_and_persists_progress(snow, memory, prin
     assert saved.step == args["step"]
     assert saved.summary == args["summary"]
     assert context.outbox[-1]["actions"][0]["data"]["case_token"] == saved.step_token
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "If it is not Offline, click That worked (meaning Not Offline).",
+        "If Offline, click Still not working.",
+        "Choose Printer > Cancel All Documents.",
+        "Clear all print jobs.",
+        "Empty the print queue.",
+        "Do not use Cancel All Documents. Instead, clear the whole print queue.",
+        "Avoid Cancel All Documents, then select Cancel All Documents.",
+        "Avoid using **Cancel all documents**, then clear the whole print queue.",
+        "Don't cancel all jobs; choose Printer > Cancel All Documents.",
+        "Do not use the wrong printer. Cancel All Documents.",
+    ],
+)
+async def test_step_rejects_reinterpreted_outcomes_and_shared_work_changes(
+    snow, memory, principal, step
+):
+    context = ToolContext(principal, snow, memory, Actions(snow, memory), Mock(), "call")
+    await context.save_case(
+        CaseProgress(skill_name="general-support", knowledge_status="available")
+    )
+    before = await context.active_case()
+    tool = next(tool for tool in build_tools(context) if tool.name == "show_case_step")
+    result = await tool.handler(
+        ToolInvocation(arguments={"title": "Printing", "step": step, "summary": "Printing fails"})
+    )
+    assert result.result_type == "failure"
+    assert context.outbox == []
+    assert await context.active_case() == before
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "Cancel only your own stuck job. Leave other people's jobs unchanged.",
+        "Select only your paused document and choose Cancel. "
+        "Do not use \u201cCancel All Documents\u201d or anything affecting the whole queue.",
+        "Click only your paused document and choose Cancel. "
+        "Avoid \u201cCancel All Documents\u201d or any action that applies to the whole queue.",
+        "Select **your** document that shows **Paused**, right-click, then choose **Cancel**.\n\n"
+        "Avoid using **Cancel all documents** so other people's jobs stay in the queue. "
+        "After your job disappears, try printing again.",
+        "Avoid choosing **Cancel All Documents**. Cancel only your own document.",
+        "Avoid selecting **Cancel All Documents**. Cancel only your own document.",
+        "Avoid clicking on **Cancel All Documents**. Cancel only your own document.",
+        "Never clear the print queue. Cancel only your own document.",
+        "Don't cancel all jobs. Resume your document only.",
+    ],
+)
+async def test_step_allows_an_action_limited_to_the_users_own_job(snow, memory, principal, step):
+    context = ToolContext(principal, snow, memory, Actions(snow, memory), Mock(), "call")
+    await context.save_case(
+        CaseProgress(skill_name="general-support", knowledge_status="available")
+    )
+    tool = next(tool for tool in build_tools(context) if tool.name == "show_case_step")
+    result = await tool.handler(
+        ToolInvocation(
+            arguments={
+                "title": "Printing",
+                "step": step,
+                "summary": "Own print job is stuck",
+            }
+        )
+    )
+    assert result.result_type == "success"
+    assert len(context.outbox) == 1
 
 
 def test_permission_requests_are_denied():

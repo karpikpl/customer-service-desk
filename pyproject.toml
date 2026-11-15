@@ -5,9 +5,11 @@ description = "Identity-scoped ServiceNow assistant for Foundry Activity Protoco
 requires-python = ">=3.13,<3.14"
 dependencies = [
     "azure-ai-agentserver-activity==1.0.0b4",
+    "azure-ai-agentserver-responses==2.2.0",
     "azure-identity>=1.25,<2",
     "azure-keyvault-secrets>=4.10,<5",
     "azure-monitor-opentelemetry-exporter>=1.0.0b58,<2",
+    "azure-storage-blob>=12.27,<13",
     "github-copilot-sdk==1.0.24",
     "httpx>=0.28,<1",
     "mcp>=1.26,<2",
@@ -39,7 +41,10 @@ service-desk = "service_desk.main:run"
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
-markers = ["snow_integration: explicit opt-in read-only tests against configured ServiceNow"]
+markers = [
+    "snow_integration: explicit opt-in read-only tests against configured ServiceNow",
+    "decision_integration: explicit opt-in billable synthetic tests against Decision-1",
+]
 
 [tool.ruff]
 line-length = 100

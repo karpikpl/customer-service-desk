@@ -142,6 +142,21 @@ wheels = [
 ]
 
 [[package]]
+name = "azure-ai-agentserver-responses"
+version = "2.2.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "azure-ai-agentserver-core" },
+    { name = "azure-core" },
+    { name = "isodate" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/5a/86/47a2379a5ab3f65822a3c5f33720c27741dac017033cda46b11a9eb2afcd/azure_ai_agentserver_responses-2.2.0.tar.gz", hash = "sha256:89b45fb644951a27b0a0e7089b414261a635d93f6c7d6c901d77a9a9a863c237", size = 824688, upload-time = "2026-09-29T05:20:58.537Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2b/f1/074471eac46970d7c6f9a57e07b6e5b498d51b45681dffba07383cca448c/azure_ai_agentserver_responses-2.2.0-py3-none-any.whl", hash = "sha256:437774ada10abdcf4669d3b590f97a8a5f7f4db129a2d8fdf06ebfb3a4b10b71", size = 434813, upload-time = "2026-09-29T05:21:00.238Z" },
+]
+
+[[package]]
 name = "azure-core"
 version = "1.41.0"
 source = { registry = "https://pypi.org/simple" }
@@ -212,6 +227,21 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/95/33/feadb708d9b8de6cc846118f287110d069ebeaee2d3abf9433695c2800ae/azure_monitor_opentelemetry_exporter-1.0.0b58.tar.gz", hash = "sha256:5152d75bd9780fef02fcc9550e0323ba3f661a8fcba017ea04b027151ae0932e", size = 362674, upload-time = "2026-10-07T17:35:54.445Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/55/fe/a010e943605fc017b1030159851e48e715fb5616675447f0d8c0a74de4e6/azure_monitor_opentelemetry_exporter-1.0.0b58-py2.py3-none-any.whl", hash = "sha256:cf036f7a99515d4e6626f3c33e5ac1ae633731882239542353e1f4a17285e9fc", size = 257459, upload-time = "2026-10-07T17:35:56.218Z" },
+]
+
+[[package]]
+name = "azure-storage-blob"
+version = "12.31.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "azure-core" },
+    { name = "cryptography" },
+    { name = "isodate" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/6f/18/eb2ade6eede419d33493016ec3243ca9860f67d0bc71aa0461cda2cad0c4/azure_storage_blob-12.31.1.tar.gz", hash = "sha256:0d6e5b860a1357efc602db04cfa7c9950ac86126edcf7db89320cde281555fe5", size = 672417, upload-time = "2026-10-29T23:34:05.69Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1a/93/b9f0dc477827887aef64012946bdba65e9aad67084ad38044661a72fe47d/azure_storage_blob-12.31.1-py3-none-any.whl", hash = "sha256:9e012d5f4ab658b7cb8a4581329d7a7aa2bf5f39b4d63baeefaae7f9e90fe6f0", size = 455904, upload-time = "2026-10-29T23:34:07.459Z" },
 ]
 
 [[package]]
@@ -368,9 +398,11 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "azure-ai-agentserver-activity" },
+    { name = "azure-ai-agentserver-responses" },
     { name = "azure-identity" },
     { name = "azure-keyvault-secrets" },
     { name = "azure-monitor-opentelemetry-exporter" },
+    { name = "azure-storage-blob" },
     { name = "github-copilot-sdk" },
     { name = "httpx" },
     { name = "mcp" },
@@ -392,9 +424,11 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "azure-ai-agentserver-activity", specifier = "==1.0.0b4" },
+    { name = "azure-ai-agentserver-responses", specifier = "==2.2.0" },
     { name = "azure-identity", specifier = ">=1.25,<2" },
     { name = "azure-keyvault-secrets", specifier = ">=4.10,<5" },
     { name = "azure-monitor-opentelemetry-exporter", specifier = ">=1.0.0b58,<2" },
+    { name = "azure-storage-blob", specifier = ">=12.27,<13" },
     { name = "github-copilot-sdk", specifier = "==1.0.24" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "mcp", specifier = ">=1.26,<2" },

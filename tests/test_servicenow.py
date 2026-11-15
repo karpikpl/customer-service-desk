@@ -19,6 +19,22 @@ async def test_reads_always_filter_caller_and_paginate(snow, principal, requests
     assert requests[1].url.params["sysparm_query"].endswith("caller_id=" + principal.caller_id)
 
 
+@pytest.mark.parametrize("method", ["POST", "PATCH", "DELETE"])
+async def test_read_only_view_blocks_writes_without_changing_teams_policy(
+    snow, principal, requests, method
+):
+    view = snow.read_only_view()
+    await view.list_incidents(principal)
+    assert requests[0].url.params["sysparm_query"].startswith("caller_id=" + principal.caller_id)
+    with pytest.raises(DeskError, match="Responses evaluation"):
+        await view._request(method, "incident", params={}, payload={"comments": "No write"})
+    assert len(requests) == 1
+    assert snow.policy.allow_create and snow.policy.allow_comments
+    assert not view.policy.allow_create and not view.policy.allow_comments
+    assert not view.policy.resolve_from and not view.policy.reopen_from
+    assert view.http is snow.http
+
+
 @pytest.mark.parametrize("number", ["INC1^ORcaller_idISNOTEMPTY", "../sys_user", "1", "INC1\n"])
 async def test_query_injection_rejected_before_http(snow, principal, requests, number):
     with pytest.raises(DeskError):

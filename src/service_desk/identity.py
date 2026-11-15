@@ -1,4 +1,4 @@
-"""Identity is taken only from a platform-authenticated Teams Activity envelope."""
+"""Caller mappings use authenticated platform identity, never message metadata."""
 
 from __future__ import annotations
 
@@ -8,13 +8,33 @@ from typing import Any
 from uuid import UUID
 
 from service_desk.config import Mapping
-from service_desk.models import DeskError, Principal
+from service_desk.models import DeskAccessError, DeskError, Principal
 
 
 class IdentityMapper:
     def __init__(self, tenant_id: str, identities: list[Mapping]) -> None:
         self.tenant_id = str(UUID(tenant_id))
         self._identities = {(item.tenant_id, item.object_id): item.caller_id for item in identities}
+        self._foundry = {item.foundry_user_id: item for item in identities if item.foundry_user_id}
+
+    def resolve_responses(self, user_id: str | None, conversation_id: str) -> Principal:
+        identity = self._foundry.get(user_id or "")
+        if identity is None or identity.tenant_id != self.tenant_id:
+            raise DeskAccessError(
+                "Your Foundry identity is not mapped for Service Desk evaluations."
+            )
+        if (
+            not conversation_id
+            or len(conversation_id) > 2000
+            or any(ord(char) < 32 for char in conversation_id)
+        ):
+            raise DeskError("I could not verify this evaluation conversation.")
+        return Principal(
+            tenant_id=identity.tenant_id,
+            object_id=identity.object_id,
+            caller_id=identity.caller_id,
+            conversation_id="responses:" + conversation_id,
+        )
 
     def resolve(self, activity: MappingABC[str, Any]) -> Principal:
         principal = self.resolve_optional(activity)

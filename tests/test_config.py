@@ -103,3 +103,14 @@ def test_duplicate_user_mapping_rejected(mapping):
             identities=mapping + mapping,
             policy=SnowPolicy(),
         )
+
+
+def test_duplicate_foundry_mapping_rejected(mapping):
+    first = mapping[0].model_copy(update={"foundry_user_id": "same-platform-user"})
+    second = first.model_copy(update={"object_id": "00000000-0000-0000-0000-000000000099"})
+    with pytest.raises(ValidationError, match="Duplicate Foundry"):
+        PrivateConfig(
+            credentials={"username": "x", "password": "y"},
+            identities=[first, second],
+            policy=SnowPolicy(),
+        )

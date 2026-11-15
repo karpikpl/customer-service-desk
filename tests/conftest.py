@@ -20,6 +20,12 @@ TICKET = "a" * 32
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(
+        "--run-decision-integration",
+        action="store_true",
+        default=False,
+        help="Run billable Decision-1 API tests with synthetic cases and Azure CLI auth.",
+    )
+    parser.addoption(
         "--run-snow-integration",
         action="store_true",
         default=False,
@@ -33,6 +39,11 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    if not config.getoption("--run-decision-integration"):
+        skip_decision = pytest.mark.skip(reason="Use --run-decision-integration for live scoring.")
+        for item in items:
+            if "decision_integration" in item.keywords:
+                item.add_marker(skip_decision)
     if not config.getoption("--run-snow-integration"):
         skip = pytest.mark.skip(reason="Use --run-snow-integration for read-only live API checks.")
         for item in items:

@@ -160,6 +160,32 @@ class ModelEvents:
             count("model_failures")
         elif kind == "assistant.turn_retry":
             count("model_retries")
+        elif kind == "session.error":
+            count("session_errors")
+            self.parent.set_status(StatusCode.ERROR)
+            status = getattr(data, "status_code", None)
+            if isinstance(status, int) and not isinstance(status, bool) and 400 <= status <= 599:
+                self.parent.set_attribute("http.response.status_code", status)
+            message = (getattr(data, "message", "") or "").casefold()
+            reason = (
+                "tool_history"
+                if any(
+                    text in message
+                    for text in ("tool_call_id", "function_call_output", "no tool output found")
+                )
+                else "context_length"
+                if "context_length" in message or "maximum context" in message
+                else "rate_limit"
+                if status == 429
+                else "authorization"
+                if status in (401, 403)
+                else "provider_request"
+                if status == 400
+                else "provider_service"
+                if isinstance(status, int) and 500 <= status <= 599
+                else "unknown"
+            )
+            self.parent.set_attribute("desk.session_error_reason", reason)
         elif kind == "assistant.usage":
             self.usage_events += 1
             for source, target in (

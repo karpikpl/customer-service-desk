@@ -500,7 +500,7 @@ def intake(
         return {
             "type": "Input.ChoiceSet",
             "id": identifier,
-            "label": label,
+            "label": label + (" (suggested - review)" if value else ""),
             "isRequired": True,
             "errorMessage": f"Choose {label.lower()}.",
             "value": value,

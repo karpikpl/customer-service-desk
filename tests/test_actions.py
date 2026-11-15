@@ -26,6 +26,9 @@ async def test_create_requires_review_and_has_exact_caller(snow, memory, princip
         "short_description": "Printer",
         "description": "Offline",
         "contact_type": "virtual_agent",
+        "comments": (
+            f"Submitted by Teams user: {principal.object_id} via Service Desk.\n\nOffline"
+        ),
     }
     again = await actions.confirm(principal, draft.id)
     assert again.status == "succeeded"

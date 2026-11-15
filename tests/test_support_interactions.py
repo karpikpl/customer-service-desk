@@ -21,11 +21,11 @@ def context(snow, memory, principal):
     catalog = Mock()
     catalog.load_skill = AsyncMock(
         return_value=Skill(
-            "email-troubleshooting",
-            "Email help",
-            "skill://email-troubleshooting",
-            "Search approved knowledge before email triage.",
-            "sha256:email",
+            "general-support",
+            "Support workflow",
+            "skill://general-support",
+            "Search approved knowledge before triage.",
+            "sha256:general",
         )
     )
     return ToolContext(principal, snow, memory, Actions(snow, memory), catalog, "call")
@@ -37,20 +37,18 @@ async def invoke(context, tool_name, **arguments):
 
 
 @pytest.mark.parametrize("path", ["local", "remote"])
-async def test_printer_skill_stays_pinned_while_card_waits_for_route(context, requests, path):
-    instructions = (
-        Path(__file__).parents[1] / "skills/printer-troubleshooting/SKILL.md"
-    ).read_text()
+async def test_generic_skill_stays_pinned_while_card_waits_for_route(context, requests, path):
+    instructions = (Path(__file__).parents[1] / "skills/general-support/SKILL.md").read_text()
     context.toolbox.load_skill.return_value = Skill(
-        "printer-troubleshooting",
-        "Printer help",
-        "skill://printer-troubleshooting",
+        "general-support",
+        "Support workflow",
+        "skill://general-support",
         instructions,
-        "sha256:printer-routes",
+        "sha256:general",
     )
-    loaded = await invoke(context, "load_case_skill", name="printer-troubleshooting")
+    loaded = await invoke(context, "load_case_skill", name="general-support")
     assert loaded.result_type == "success"
-    context.toolbox.load_skill.assert_awaited_once_with("printer-troubleshooting", "call")
+    context.toolbox.load_skill.assert_awaited_once_with("general-support", "call")
     assert context.outbox == []
     shown = await invoke(
         context,
@@ -65,7 +63,7 @@ async def test_printer_skill_stays_pinned_while_card_waits_for_route(context, re
     )
     assert shown.result_type == "success"
     progress = await context.active_case()
-    assert progress.skill_name == "printer-troubleshooting"
+    assert progress.skill_name == "general-support"
     assert progress.interaction == "choice"
     assert progress.selected_option is None
     assert progress.knowledge_status == "unchecked"
@@ -85,7 +83,7 @@ async def test_printer_skill_stays_pinned_while_card_waits_for_route(context, re
     selected = await resumed.active_case()
     assert selected.selected_option.id == path
     assert selected.skill_content == instructions
-    assert selected.skill_digest == "sha256:printer-routes"
+    assert selected.skill_digest == "sha256:general"
     assert selected.options == []
     assert requests == []
 
@@ -209,11 +207,11 @@ async def test_loading_skill_preserves_a_general_decision_but_requires_fresh_kno
         context, CardAction(verb="case_option", case_token=progress.step_token, option_id="triage")
     )
     assert "load a relevant advertised skill" in prompt
-    result = await invoke(context, "load_case_skill", name="email-troubleshooting")
+    result = await invoke(context, "load_case_skill", name="general-support")
     assert result.result_type == "success"
     saved = await context.active_case()
     assert saved.selected_option.id == "triage"
-    assert saved.skill_digest == "sha256:email"
+    assert saved.skill_digest == "sha256:general"
     assert saved.knowledge_status == "unchecked"
     result = await invoke(
         context, "show_case_step", title="Check", step="Check the status.", summary="Email issue"
@@ -222,10 +220,10 @@ async def test_loading_skill_preserves_a_general_decision_but_requires_fresh_kno
     assert "Search ServiceNow knowledge" in result.text_result_for_llm
 
 
-async def test_explicit_new_topic_repins_skill_and_invalidates_old_choices(context):
+async def test_explicit_new_topic_resets_generic_case_and_invalidates_old_choices(context):
     await context.save_case(
         CaseProgress(
-            skill_name="printer-troubleshooting",
+            skill_name="general-support",
             skill_digest="sha256:old",
             skill_content="Old printing procedure",
             summary="Old printer problem",
@@ -233,18 +231,38 @@ async def test_explicit_new_topic_repins_skill_and_invalidates_old_choices(conte
             step_token="a" * 32,
         )
     )
-    assert (
-        await invoke(context, "load_case_skill", name="email-troubleshooting")
-    ).result_type == "failure"
-    result = await invoke(
-        context, "load_case_skill", name="email-troubleshooting", start_new_case=True
-    )
+    result = await invoke(context, "load_case_skill", name="general-support")
+    assert result.result_type == "success"
+    assert (await context.active_case()).summary == "Old printer problem"
+    result = await invoke(context, "load_case_skill", name="general-support", start_new_case=True)
     assert result.result_type == "success"
     progress = await context.active_case()
-    assert progress.skill_name == "email-troubleshooting"
+    assert progress.skill_name == "general-support"
     assert progress.knowledge_status == "unchecked"
     assert progress.summary == ""
     assert progress.step_token != "a" * 32
+
+
+async def test_legacy_migration_preserves_facts_and_invalidates_old_actions(context):
+    await context.save_case(
+        CaseProgress(
+            skill_name="printer-troubleshooting",
+            skill_content="Old product procedure",
+            skill_digest="sha256:old",
+            summary="The user's printer is paused.",
+            device="Office Printer FR123123",
+            outcome="The previous action did not help.",
+            step_token="a" * 32,
+        )
+    )
+    migrated = await context.active_case()
+    assert migrated.skill_name == "general-support"
+    assert migrated.skill_content == migrated.skill_digest == ""
+    assert migrated.device == "Office Printer FR123123"
+    assert migrated.summary == "The user's printer is paused."
+    assert migrated.outcome == "The previous action did not help."
+    with pytest.raises(DeskError, match="outdated"):
+        await dispatch(context, CardAction(verb="case_worked", case_token="a" * 32))
 
 
 @pytest.mark.parametrize("outcome", ["available", "not_found", "unavailable"])
@@ -264,7 +282,7 @@ async def test_knowledge_is_searched_before_steps_and_actual_sources_are_rendere
         else None,
     )
     monkeypatch.setattr(context.snow, "search_knowledge", search)
-    await invoke(context, "load_case_skill", name="email-troubleshooting")
+    await invoke(context, "load_case_skill", name="general-support")
     result = await invoke(context, "search_approved_knowledge", query="Outlook")
     assert result.result_type == ("failure" if outcome == "unavailable" else "success")
     progress = await context.active_case()
@@ -286,6 +304,60 @@ async def test_knowledge_is_searched_before_steps_and_actual_sources_are_rendere
     assert (article.number if outcome == "available" else "General guidance") in source_text
     if outcome == "available":
         assert article.url in json.dumps(context.outbox[-1])
+
+
+@pytest.mark.parametrize("outcome", ["available", "not_found", "unavailable"])
+async def test_empty_title_phrase_gets_one_subject_search_with_actual_sources(
+    context, monkeypatch, outcome
+):
+    article = Article(
+        number="KB0000123",
+        title="Printer troubleshooting - remote checks",
+        text="Check only your own document.",
+        url="https://mock.service-now.com/kb_view.do?sys_kb_id=" + "a" * 32,
+    )
+    fallback = (
+        DeskError("Approved knowledge unavailable")
+        if outcome == "unavailable"
+        else [article]
+        if outcome == "available"
+        else []
+    )
+    search = AsyncMock(side_effect=[[], fallback])
+    monkeypatch.setattr(context.snow, "search_knowledge", search)
+    result = await invoke(context, "search_approved_knowledge", query="printer remote checks")
+    assert [call.args[0] for call in search.await_args_list] == [
+        "printer remote checks",
+        "printer",
+    ]
+    assert result.result_type == ("failure" if outcome == "unavailable" else "success")
+    progress = await context.active_case()
+    assert progress.knowledge_status == outcome
+    assert context.knowledge_sources == (
+        progress.knowledge_sources if outcome == "available" else []
+    )
+    if outcome == "available":
+        assert progress.knowledge_sources[0].url == article.url
+        assert article.title in result.text_result_for_llm
+    else:
+        assert progress.knowledge_sources == []
+
+
+async def test_matching_title_phrase_does_not_broaden_search(context, monkeypatch):
+    search = AsyncMock(
+        return_value=[
+            Article(
+                number="KB0000123",
+                title="Printer troubleshooting - remote checks",
+                text="Check your document.",
+                url="https://mock.service-now.com/kb_view.do?sys_kb_id=" + "a" * 32,
+            )
+        ]
+    )
+    monkeypatch.setattr(context.snow, "search_knowledge", search)
+    result = await invoke(context, "search_approved_knowledge", query="remote checks")
+    assert result.result_type == "success"
+    search.assert_awaited_once_with("remote checks")
 
 
 async def test_outcome_is_consumed_once_and_cannot_be_used_as_an_information_answer(context):

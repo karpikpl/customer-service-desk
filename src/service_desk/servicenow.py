@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 import time
 from typing import Any
@@ -40,6 +41,7 @@ class SnowClient:
     ) -> None:
         self.url = url
         self.policy = policy
+        self.read_only = False
         self._classifications: tuple[float, dict[str, str]] | None = None
         self.http = httpx.AsyncClient(
             base_url=url + "/api/now/table/",
@@ -54,6 +56,20 @@ class SnowClient:
 
     async def close(self) -> None:
         await self.http.aclose()
+
+    def read_only_view(self) -> SnowClient:
+        # The original client owns the shared transport and its lifetime.
+        view = copy.copy(self)
+        view.read_only = True
+        view.policy = self.policy.model_copy(
+            update={
+                "allow_create": False,
+                "allow_comments": False,
+                "resolve_from": [],
+                "reopen_from": [],
+            }
+        )
+        return view
 
     def _incident(self, record: dict[str, Any], principal: Principal) -> Incident:
         if _value(record, "caller_id") != principal.caller_id:
@@ -85,6 +101,8 @@ class SnowClient:
         params: dict[str, str],
         payload: dict[str, str] | None = None,
     ) -> Any:
+        if self.read_only and method.upper() != "GET":
+            raise DeskError("ServiceNow writes are disabled on the Responses evaluation endpoint.")
         span = trace.get_current_span()
         span.set_attribute("http.request.method", method)
         resource = (

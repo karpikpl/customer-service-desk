@@ -9,6 +9,15 @@ services:
     foundry-project:
         host: azure.ai.project
         endpoint: ${FOUNDRY_PROJECT_ENDPOINT}
+        deployments:
+            - model:
+                format: Microsoft
+                name: Microsoft-Decision-1
+                version: "1"
+              name: service-desk-decision-1
+              sku:
+                capacity: 20
+                name: DataZoneStandard
     service-desk:
         project: .
         host: azure.ai.agent
@@ -32,6 +41,7 @@ services:
                 - type: BotServiceRbac
             protocols:
                 - activity
+                - responses
         container:
             resources:
                 cpu: "1"
@@ -39,9 +49,12 @@ services:
         description: Identity-scoped ServiceNow incidents and Toolbox-powered troubleshooting in Teams.
         displayName: Customer Service Desk
         kind: hosted
-        name: customer-service-desk
+        # Preserve the existing backend identity independently of display branding.
+        name: dupont-service-desk
         protocols:
             - protocol: activity
+              version: 2.0.0
+            - protocol: responses
               version: 2.0.0
         startupCommand: python main.py
 infra:

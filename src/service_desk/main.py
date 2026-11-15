@@ -19,7 +19,7 @@ from opentelemetry import trace
 
 from service_desk import cards, commands, telemetry
 from service_desk.actions import Actions
-from service_desk.activities import CardAction, dispatch, match_case_option, parse_action
+from service_desk.activities import CardAction, dispatch, parse_action, prepare_case_message
 from service_desk.agent import DeskAgent
 from service_desk.config import Settings, load_private
 from service_desk.feedback import (
@@ -30,7 +30,9 @@ from service_desk.feedback import (
     parse_native_feedback,
 )
 from service_desk.identity import IdentityMapper, teams_identity
-from service_desk.models import DeskError, KnowledgeSource
+from service_desk.models import DeskAccessError, DeskError, KnowledgeSource, Principal
+from service_desk.progress import TeamsProgress
+from service_desk.responses import DeskServerHost, register_responses
 from service_desk.servicenow import SnowClient
 from service_desk.state import FoundryState, conversation_principal, reset_conversation
 from service_desk.toolbox import SkillCatalog, ToolboxError
@@ -43,13 +45,14 @@ _GREETING = re.compile(
     rf"(?:{_SALUTATION}(?:[,.!?\s]+{_CAPABILITIES})?|{_CAPABILITIES}|help|start)[!?.\s]*",
     flags=re.IGNORECASE,
 )
+_CASE_RESPONSES = {"case_option", "case_answer", "case_unknown", "case_worked", "case_failed"}
 
 
 def hosted_call_id() -> str:
     call_id = get_request_context().call_id
     if not os.environ.get("FOUNDRY_HOSTING_ENVIRONMENT") or not call_id:
         raise DeskError(
-            "This action requires the authenticated Foundry-hosted Teams endpoint. "
+            "This action requires an authenticated Foundry-hosted endpoint. "
             "Local testing uses synthetic fixtures only."
         )
     return call_id
@@ -83,6 +86,36 @@ class Runtime:
         await self.initialize()
         assert self.mapper is not None and self.snow is not None
         principal = self.mapper.resolve(activity)
+        async with self._principal_turn(principal, call_id, activity.get("id") or call_id) as turn:
+            yield turn
+
+    async def responses_principal(self, conversation_id: str) -> Principal:
+        try:
+            hosted_call_id()
+        except DeskError as exc:
+            raise DeskAccessError(str(exc)) from None
+        user_id = get_request_context().user_id
+        if not user_id:
+            raise DeskAccessError("Authenticated Foundry user context is required for evaluations.")
+        await self.initialize()
+        assert self.mapper is not None
+        return self.mapper.resolve_responses(user_id, conversation_id)
+
+    @asynccontextmanager
+    async def responses_turn(
+        self, conversation_id: str, request_id: str
+    ) -> AsyncIterator[ToolContext]:
+        principal = await self.responses_principal(conversation_id)
+        call_id = hosted_call_id()
+        async with self._principal_turn(principal, call_id, request_id, read_only=True) as turn:
+            yield turn
+
+    @asynccontextmanager
+    async def _principal_turn(
+        self, principal: Principal, call_id: str, request_id: str, *, read_only: bool = False
+    ) -> AsyncIterator[ToolContext]:
+        assert self.snow is not None
+        snow = self.snow.read_only_view() if read_only else self.snow
         lock = self.locks.setdefault(principal.scope, asyncio.Lock())
         with telemetry.operation("conversation_lock"):
             await lock.acquire()
@@ -94,18 +127,18 @@ class Runtime:
                 principal = await conversation_principal(state, principal, refresh=True)
                 yield ToolContext(
                     principal=principal,
-                    snow=self.snow,
+                    snow=snow,
                     state=state,
                     actions=Actions(
-                        self.snow,
+                        snow,
                         state,
                         self.settings.confirmation_ttl,
-                        require_confirmation=self.settings.require_write_confirmation,
+                        require_confirmation=read_only or self.settings.require_write_confirmation,
                     ),
                     toolbox=self.toolbox,
                     call_id=call_id,
                     portal_path=self.settings.snow_portal_path,
-                    request_id=activity.get("id") or call_id,
+                    request_id=request_id,
                 )
             finally:
                 await state.close()
@@ -137,7 +170,13 @@ def feedback_message(message: Activity) -> Activity:
 
 
 @telemetry.traced("teams.card")
-async def deliver(context: Any, card: cards.Card, *, update: bool = False) -> str:
+async def deliver(
+    context: Any,
+    card: cards.Card,
+    *,
+    update: bool = False,
+    progress: TeamsProgress | None = None,
+) -> str:
     # Teams splits text plus a card into two messages, which cannot be updated together.
     message = feedback_message(
         Activity(
@@ -152,7 +191,9 @@ async def deliver(context: Any, card: cards.Card, *, update: bool = False) -> st
         telemetry.delivered()
         return message.id
     else:
-        response = await context.send_activity(message)
+        response = (
+            await progress.send_final(message) if progress else await context.send_activity(message)
+        )
         telemetry.delivered()
         return response.id if isinstance(response.id, str) else ""
 
@@ -164,6 +205,7 @@ async def deliver_knowledge(
     sources: list[KnowledgeSource],
     *,
     update: bool = False,
+    progress: TeamsProgress | None = None,
 ) -> str:
     body = re.sub(r"<[^>]*>", "", answer).strip()[:4000]
     missing = [source for source in sources if source.url not in body]
@@ -186,14 +228,17 @@ async def deliver_knowledge(
         await context.update_activity(message)
         telemetry.delivered()
         return message.id
-    response = await context.send_activity(message)
+    response = (
+        await progress.send_final(message) if progress else await context.send_activity(message)
+    )
     telemetry.delivered()
     return response.id if isinstance(response.id, str) else ""
 
 
 def create_host(settings: Settings) -> ActivityAgentServerHost:
     runtime = Runtime(settings)
-    host = ActivityAgentServerHost()
+    host = DeskServerHost()
+    register_responses(host, runtime)
     app = host.agent_app
     recent_welcomes: deque[tuple[str, str]] = deque(maxlen=256)
     recent_replies: OrderedDict[tuple[str, str], str] = OrderedDict()
@@ -212,8 +257,14 @@ def create_host(settings: Settings) -> ActivityAgentServerHost:
             if len(recent_replies) > 256:
                 recent_replies.popitem(last=False)
 
-    async def send_card(context: Any, card: cards.Card, *, update: bool = False) -> None:
-        response_id = await deliver(context, card, update=update)
+    async def send_card(
+        context: Any,
+        card: cards.Card,
+        *,
+        update: bool = False,
+        progress: TeamsProgress | None = None,
+    ) -> None:
+        response_id = await deliver(context, card, update=update, progress=progress)
         remember_reply(context, response_id)
 
     def record_message_feedback(activity: dict[str, Any], rating: FeedbackRating) -> None:
@@ -358,8 +409,11 @@ def create_host(settings: Settings) -> ActivityAgentServerHost:
 
     async def process_inner(context: Any, *, update: bool = False) -> None:
         activity = context.activity.model_dump(by_alias=True, exclude_none=True)
+        progress = TeamsProgress(context)
         try:
             action = parse_action(activity)
+            if action and action.verb in _CASE_RESPONSES:
+                update = False
             prompt = (activity.get("text") or "").strip()
             command = commands.parse_command(prompt) if not action else None
             telemetry.route("action" if action else "conversation", action.verb if action else "")
@@ -411,9 +465,22 @@ def create_host(settings: Settings) -> ActivityAgentServerHost:
                     # SDK callbacks lack host context; this turn has already been authenticated.
                     turn.capture_feedback = lambda value: record_message_feedback(activity, value)
                 if not action:
-                    action = await match_case_option(turn, prompt)
+                    action = await prepare_case_message(turn, prompt)
                 if action:
                     card, prompt = await dispatch(turn, action)
+                    if turn.selection_text and activity.get("value"):
+                        receipt = Activity(
+                            type=ActivityTypes.message,
+                            id=context.activity.reply_to_id,
+                            text=turn.selection_text,
+                            text_format="plain",
+                            attachments=[],
+                        )
+                        if receipt.id:
+                            await context.update_activity(receipt)
+                        else:
+                            await context.send_activity(receipt)
+                        telemetry.delivered()
                     if card:
                         await send_card(context, card, update=update)
                         return
@@ -421,39 +488,32 @@ def create_host(settings: Settings) -> ActivityAgentServerHost:
                 async for kind, value in runtime.agent.ask(turn, prompt):
                     if kind == "final":
                         final = value
+                    elif kind == "progress":
+                        await progress.update(value)
                 if turn.knowledge_searched and not turn.outbox and final:
                     response_id = await deliver_knowledge(
                         context,
                         final,
                         turn.knowledge_sources,
                         update=update,
+                        progress=progress,
                     )
                     remember_reply(context, response_id)
                     return
                 continuation = cards.follow_up(active_case=bool(await turn.active_case()))
-                has_interaction = any(
-                    action.get("verb")
-                    in (
-                        "case_option",
-                        "case_answer",
-                        "case_worked",
-                        "case_failed",
-                        "prepare_create",
-                        "prepare_comment",
-                        "prepare_resolve",
-                        "confirm",
-                    )
-                    for card in turn.outbox
-                    for action in card.get("actions", [])
-                ) or any(card["body"][1]["text"] == "Change confirmed" for card in turn.outbox)
-                if final and not has_interaction:
-                    await send_card(context, cards.answer(final))
+                if final and not turn.outbox:
+                    await send_card(context, cards.answer(final), progress=progress)
                 for card in turn.outbox or [continuation]:
-                    await send_card(context, card, update=update)
+                    await send_card(context, card, update=update, progress=progress)
                     update = False
         except DeskError as exc:
             telemetry.handled_error(exc)
-            await send_card(context, cards.notice("Unable to continue", str(exc)), update=update)
+            await send_card(
+                context,
+                cards.notice("Unable to continue", str(exc)),
+                update=update,
+                progress=progress,
+            )
         except Exception as exc:
             telemetry.handled_error(exc)
             # SDK/transport failures are sanitized at the Activity boundary.
@@ -468,6 +528,7 @@ def create_host(settings: Settings) -> ActivityAgentServerHost:
                     "check the incident before repeating it.",
                 ),
                 update=update,
+                progress=progress,
             )
 
     @app.activity("message")
@@ -503,8 +564,10 @@ def create_host(settings: Settings) -> ActivityAgentServerHost:
             )
             return
         accepted = False
+        selection_action = False
         try:
             action = parse_action(activity)
+            selection_action = bool(action and action.verb in _CASE_RESPONSES)
             if action and action.verb in ("feedback_like", "feedback_dislike", "feedback_submit"):
                 try:
                     record_card_feedback(activity, action)
@@ -551,16 +614,27 @@ def create_host(settings: Settings) -> ActivityAgentServerHost:
                     )
                 ],
             )
+        response_body = {
+            "statusCode": 200,
+            "type": "application/vnd.microsoft.card.adaptive",
+            "value": response_card,
+        }
+        if selection_action:
+            response_body = {
+                "statusCode": 200,
+                "type": "application/vnd.microsoft.activity.message",
+                "value": (
+                    "Response received."
+                    if accepted
+                    else "Service Desk is busy. Please retry once your current requests finish."
+                ),
+            }
         await context.send_activity(
             Activity(
                 type=ActivityTypes.invoke_response,
                 value=InvokeResponse(
                     status=200,
-                    body={
-                        "statusCode": 200,
-                        "type": "application/vnd.microsoft.card.adaptive",
-                        "value": response_card,
-                    },
+                    body=response_body,
                 ),
             )
         )

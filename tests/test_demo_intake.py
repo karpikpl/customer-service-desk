@@ -12,7 +12,7 @@ from service_desk import cards
 from service_desk.actions import Actions
 from service_desk.activities import CardAction, dispatch
 from service_desk.commands import Command, run_data_command
-from service_desk.models import DeskError, DraftRequest
+from service_desk.models import CaseProgress, DeskError, DraftRequest
 from service_desk.tools import ToolContext, build_tools
 
 
@@ -34,11 +34,13 @@ def create_request(**changes):
     )
 
 
+@pytest.mark.parametrize("allow_comments", [False, True])
 async def test_richer_payload_uses_choices_and_keeps_context_out_of_reference_fields(
-    snow, memory, principal, requests
+    snow, memory, principal, requests, allow_comments
 ):
+    snow.policy = snow.policy.model_copy(update={"allow_comments": allow_comments})
     draft = await Actions(snow, memory).prepare(principal, create_request())
-    assert draft.payload == {
+    expected = {
         "caller_id": principal.caller_id,
         "short_description": "Printer is offline",
         "description": (
@@ -51,6 +53,15 @@ async def test_richer_payload_uses_choices_and_keeps_context_out_of_reference_fi
         "urgency": "1",
         "contact_type": "virtual_agent",
     }
+    if allow_comments:
+        expected["comments"] = (
+            f"Submitted by Teams user: {principal.object_id} via Service Desk.\n\n"
+            + expected["description"]
+        )
+        assert cards.escaped(expected["comments"], limit=4500) in [
+            item.get("text") for item in cards.review(draft)["body"]
+        ]
+    assert draft.payload == expected
     assert all(request.method == "GET" for request in requests)
     await Actions(snow, memory).confirm(principal, draft.id)
     assert len([request for request in requests if request.url.path.endswith("/sys_choice")]) == 1
@@ -108,6 +119,26 @@ async def test_form_is_prefilled_and_submit_mode_matches_configuration(
     assert next(item for item in form["body"] if item.get("id") == "title")["value"] == (
         "Printer is offline"
     )
+    classification = next(item for item in form["body"] if item.get("id") == "classification")
+    assert classification["value"] == "hardware"
+    assert classification["label"] == "Category / subcategory (suggested - review)"
+    levels = next(
+        item
+        for item in form["body"]
+        if item.get("type") == "ColumnSet" and item["columns"][0]["items"][0].get("id") == "impact"
+    )
+    impact, urgency = [column["items"][0] for column in levels["columns"]]
+    assert (impact["value"], urgency["value"]) == ("2", "1")
+    assert impact["label"] == "Impact (suggested - review)"
+    assert urgency["label"] == "Urgency (suggested - review)"
+    additional = next(item for item in form["body"] if item.get("id") == "incident-context")
+    assert additional["isVisible"]
+    assert {item["id"]: item["value"] for item in additional["items"]} == {
+        "reported_location": "Floor 2",
+        "device": "Printer A",
+        "business_impact": "Team cannot print shipping labels.",
+        "attempted_steps": "Checked the selected queue.",
+    }
     assert all(request.method == "GET" for request in requests)
     action_data = {
         **form["actions"][0]["data"],
@@ -130,6 +161,132 @@ async def test_form_is_prefilled_and_submit_mode_matches_configuration(
     assert len([request for request in requests if request.method == "POST"]) == (
         0 if require_confirmation else 1
     )
+
+
+async def test_incident_form_options_are_current_read_only_choices(
+    snow, memory, principal, requests
+):
+    context = ToolContext(principal, snow, memory, Actions(snow, memory), Mock(), "call")
+    tool = next(t for t in build_tools(context) if t.name == "get_incident_form_options")
+    result = await tool.handler(ToolInvocation(arguments={}))
+    assert result.result_type == "success"
+    options = json.loads(result.text_result_for_llm)
+    assert options["classifications"] == [
+        {"category": "hardware", "subcategory": "", "label": "Hardware"},
+        {"category": "software", "subcategory": "", "label": "Software"},
+        {"category": "software", "subcategory": "email", "label": "Software / Email"},
+    ]
+    assert options["impact"]["2"] == "Medium - team"
+    assert options["urgency"]["1"] == "High - blocked, no workaround"
+    assert context.outbox == []
+    assert all(request.method == "GET" for request in requests)
+
+
+@pytest.mark.parametrize(
+    "changes", [{"category": "invented"}, {"category": "hardware", "subcategory": "email"}]
+)
+async def test_model_cannot_prefill_an_unavailable_classification(
+    snow, memory, principal, requests, changes
+):
+    context = ToolContext(principal, snow, memory, Actions(snow, memory), Mock(), "call")
+    tool = next(t for t in build_tools(context) if t.name == "prepare_incident_change")
+    result = await tool.handler(ToolInvocation(arguments=create_request(**changes).model_dump()))
+    assert result.result_type == "failure"
+    assert "get_incident_form_options" in result.text_result_for_llm
+    assert context.outbox == []
+    assert all(request.method == "GET" for request in requests)
+
+
+@pytest.mark.parametrize("verb", ["intake", "case_intake"])
+async def test_case_intake_preserves_context_for_model_prefilling(
+    snow, memory, principal, requests, verb
+):
+    context = ToolContext(principal, snow, memory, Actions(snow, memory), Mock(), "call")
+    await context.save_case(
+        CaseProgress(
+            summary="Keyboard Esc key fails. One employee affected. External keyboard works.",
+            step="Tried another USB port; the Esc key still does not work.",
+            step_token="c" * 32,
+        )
+    )
+    card, prompt = await dispatch(
+        context, CardAction(verb=verb, case_token="c" * 32 if verb == "case_intake" else "")
+    )
+    assert card is None
+    assert "get_incident_form_options" in prompt
+    assert "Keyboard Esc key fails" in prompt
+    assert "another USB port" in prompt
+    assert "Display the form; do not submit it." in prompt
+    assert context.outbox == []
+    assert requests == []
+
+
+async def test_case_intake_rejects_stale_context(snow, memory, principal):
+    context = ToolContext(principal, snow, memory, Actions(snow, memory), Mock(), "call")
+    await context.save_case(CaseProgress(step_token="c" * 32))
+    with pytest.raises(DeskError, match="outdated"):
+        await dispatch(context, CardAction(verb="case_intake", case_token="d" * 32))
+
+
+async def test_prefill_leaves_unknown_facts_blank(snow, memory, principal):
+    context = ToolContext(principal, snow, memory, Actions(snow, memory), Mock(), "call")
+    form = await context.incident_form(
+        DraftRequest(operation="create", short_description="Keyboard issue")
+    )
+    assert "suggested - review" not in json.dumps(form)
+    additional = next(item for item in form["body"] if item.get("id") == "incident-context")
+    assert not additional["isVisible"]
+    assert all(item["value"] == "" for item in additional["items"])
+
+
+@pytest.mark.parametrize(
+    "verb,answer,expected",
+    [
+        ("case_answer", "Office Printer FR123123", "Office Printer FR123123"),
+        ("case_unknown", "", ""),
+        ("case_answer", "I don't know", ""),
+    ],
+)
+async def test_device_answer_survives_turns_and_prefills_the_dedicated_intake_field(
+    snow, memory, principal, requests, verb, answer, expected
+):
+    context = ToolContext(principal, snow, memory, Actions(snow, memory), Mock(), "call")
+    tool = next(tool for tool in build_tools(context) if tool.name == "show_case_step")
+    result = await tool.handler(
+        ToolInvocation(
+            arguments={
+                "title": "Printing",
+                "step": "What is the printer name?",
+                "summary": "Printing fails",
+                "interaction": "information",
+                "requested_fact": "device",
+            }
+        )
+    )
+    assert result.result_type == "success"
+    saved = await context.active_case()
+    await dispatch(
+        context,
+        CardAction(verb=verb, case_token=saved.step_token, case_answer=answer),
+    )
+    restarted = ToolContext(principal, snow, memory, Actions(snow, memory), Mock(), "next-call")
+    request = DraftRequest(operation="create", short_description="Printing fails")
+    prepare = next(
+        tool for tool in build_tools(restarted) if tool.name == "prepare_incident_change"
+    )
+    result = await prepare.handler(ToolInvocation(arguments=request.model_dump()))
+    assert result.result_type == "success"
+    form = restarted.outbox[-1]
+    additional = next(item for item in form["body"] if item.get("id") == "incident-context")
+    device = next(item for item in additional["items"] if item["id"] == "device")
+    assert device["value"] == expected
+    assert (await restarted.active_case()).requested_fact == ""
+    overridden = await restarted.incident_form(request.model_copy(update={"device": "Printer B"}))
+    assert "Printer B" in json.dumps(overridden)
+    edited = await restarted.incident_form(request)
+    edited_context = next(item for item in edited["body"] if item.get("id") == "incident-context")
+    assert next(item for item in edited_context["items"] if item["id"] == "device")["value"] == ""
+    assert all(request.method == "GET" for request in requests)
 
 
 async def test_direct_submissions_are_claimed_once_and_changed_replay_is_rejected(

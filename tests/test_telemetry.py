@@ -186,6 +186,42 @@ def test_model_usage_fallback_and_unfinished_call_are_explicit(spans):
     assert "desk.model_calls" not in by_name(spans, "agent")[-1].attributes
 
 
+@pytest.mark.parametrize(
+    ("status", "message", "reason"),
+    [
+        (400, "No tool output found for function_call_output PRIVATE", "tool_history"),
+        (400, "maximum context PRIVATE", "context_length"),
+        (429, "PRIVATE", "rate_limit"),
+        (403, "PRIVATE", "authorization"),
+        (400, "PRIVATE", "provider_request"),
+        (503, "PRIVATE", "provider_service"),
+        (None, "PRIVATE", "unknown"),
+    ],
+)
+def test_session_error_records_only_safe_classification(spans, status, message, reason):
+    with telemetry.turn(), telemetry.operation("agent") as parent:
+        observer = telemetry.ModelEvents(parent)
+        observer.observe(
+            "session.error",
+            SimpleNamespace(
+                message=message,
+                status_code=status,
+                error_type="PRIVATE-TYPE",
+                error_code="PRIVATE-CODE",
+                stack="PRIVATE-STACK",
+                url="https://private/",
+            ),
+        )
+        observer.close()
+    agent = by_name(spans, "agent")[0]
+    assert agent.status.status_code == StatusCode.ERROR
+    assert agent.attributes["desk.session_error_reason"] == reason
+    assert agent.attributes.get("http.response.status_code") == status
+    assert by_name(spans, "turn")[0].attributes["desk.session_errors"] == 1
+    assert not agent.events
+    assert "PRIVATE" not in str([span.attributes for span in spans.get_finished_spans()])
+
+
 async def test_only_successful_content_delivery_sets_first_sent_time(spans):
     from service_desk import cards
 

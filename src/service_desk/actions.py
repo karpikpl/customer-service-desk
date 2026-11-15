@@ -10,6 +10,15 @@ from service_desk.servicenow import SnowClient
 from service_desk.state import Item, State, require_current_conversation
 
 
+def attributed_comment(principal: Principal, comment: str) -> str:
+    author = (
+        f"{principal.display_name} (Teams user: {principal.object_id})"
+        if principal.display_name
+        else f"Teams user: {principal.object_id}"
+    )
+    return f"Submitted by {author} via Service Desk.\n\n{comment.strip()}"
+
+
 class Actions:
     def __init__(
         self,
@@ -61,6 +70,8 @@ class Actions:
                 "description": description,
                 "contact_type": "virtual_agent",
             }
+            if policy.allow_comments:
+                payload["comments"] = attributed_comment(principal, description)
             if request.subcategory and not request.category:
                 raise DeskError("Choose a category for this subcategory.")
             if request.category:
@@ -85,16 +96,7 @@ class Actions:
                     raise DeskError(
                         "A nonempty customer-visible comment is required and must be enabled."
                     )
-                author = (
-                    f"{principal.display_name} (Teams user: {principal.object_id})"
-                    if principal.display_name
-                    else f"Teams user: {principal.object_id}"
-                )
-                payload = {
-                    "comments": (
-                        f"Submitted by {author} via Service Desk.\n\n{request.comment.strip()}"
-                    )
-                }
+                payload = {"comments": attributed_comment(principal, request.comment)}
             elif request.operation == "resolve":
                 if (
                     target.state not in policy.resolve_from

@@ -41,6 +41,11 @@ class Settings(BaseSettings):
     local_config_file: Path | None = None
     confirmation_ttl: int = Field(default=600, ge=60, le=3600)
     require_write_confirmation: bool = True
+    attachments_enabled: bool = False
+    attachments_account_url: str = ""
+    attachments_container: str = ""
+    attachments_file_origins: list[str] = Field(default_factory=list)
+    attachments_bot_origins: list[str] = Field(default_factory=list)
     state_store_name: str = Field(
         default="customer-service-desk-v1", pattern=r"^[a-z][a-z0-9-]{2,63}$"
     )
@@ -60,6 +65,23 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def secret_source(self) -> Self:
+        if self.attachments_enabled:
+            account = urlsplit(https_url(self.attachments_account_url))
+            if (
+                not account.hostname
+                or not account.hostname.endswith(".blob.core.windows.net")
+                or account.path not in ("", "/")
+                or account.query
+                or account.port not in (None, 443)
+                or not self.attachments_container.startswith("service-desk-attachments")
+            ):
+                raise ValueError("Configure a dedicated Azure Blob attachment container.")
+            if not self.attachments_file_origins or not self.attachments_bot_origins:
+                raise ValueError("Configure exact trusted file and Bot Connector origins.")
+            for origin in self.attachments_file_origins + self.attachments_bot_origins:
+                parsed = urlsplit(https_url(origin))
+                if parsed.path not in ("", "/") or parsed.query or parsed.port not in (None, 443):
+                    raise ValueError("Attachment origins must be HTTPS origins on port 443.")
         snow = urlsplit(self.snow_url)
         if snow.path not in ("", "/") or snow.query:
             raise ValueError("DESK_SNOW_URL must be the instance origin only.")
@@ -85,6 +107,7 @@ class Mapping(Model):
     tenant_id: str
     object_id: str
     caller_id: SysId
+    foundry_user_id: str = Field(default="", pattern=r"^[^\x00-\x20\x7f]{0,2048}$")
 
     @field_validator("tenant_id", "object_id")
     @classmethod
@@ -147,6 +170,9 @@ class PrivateConfig(Model):
         keys = [(item.tenant_id, item.object_id) for item in self.identities]
         if len(set(keys)) != len(keys):
             raise ValueError("Duplicate identity mappings are not allowed.")
+        foundry_ids = [item.foundry_user_id for item in self.identities if item.foundry_user_id]
+        if len(set(foundry_ids)) != len(foundry_ids):
+            raise ValueError("Duplicate Foundry identity mappings are not allowed.")
         return self
 
 

@@ -76,7 +76,11 @@ class DraftRequest(Model):
     impact: Literal["", "1", "2", "3"] = ""
     urgency: Literal["", "1", "2", "3"] = ""
     reported_location: str = Field(default="", max_length=160)
-    device: str = Field(default="", max_length=160)
+    device: str = Field(
+        default="",
+        max_length=160,
+        description="The device/printer name explicitly reported by the user, when known.",
+    )
     business_impact: str = Field(default="", max_length=500)
     attempted_steps: str = Field(default="", max_length=1000)
     comment: str = Field(default="", max_length=4000)
@@ -106,9 +110,11 @@ class CaseOption(Model):
 
 
 class CaseProgress(Model):
+    workflow_version: int = 1
     skill_name: str = ""
     skill_digest: str = ""
     skill_content: str = Field(default="", max_length=64000)
+    title: str = Field(default="", max_length=120)
     summary: str = Field(default="", max_length=4000)
     step: str = Field(default="", max_length=2000)
     outcome: str = Field(default="", max_length=4000)
@@ -116,9 +122,15 @@ class CaseProgress(Model):
     options: list[CaseOption] = Field(default_factory=list, max_length=3)
     selected_option: CaseOption | None = None
     interaction: Literal["outcome", "information", "choice"] = "outcome"
+    requested_fact: Literal["", "device"] = ""
+    device: str = Field(default="", max_length=160)
     knowledge_status: Literal["unchecked", "available", "not_found", "unavailable"] = "unchecked"
     knowledge_sources: list[KnowledgeSource] = Field(default_factory=list, max_length=3)
 
 
 class DeskError(Exception):
     """An actionable, safe message suitable for the user."""
+
+
+class DeskAccessError(DeskError):
+    """The authenticated caller is not authorized for this channel."""

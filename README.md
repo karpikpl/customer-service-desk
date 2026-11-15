@@ -1,7 +1,7 @@
 # Customer Service Desk
 
-A Python **Microsoft Foundry hosted agent implementing Activity Protocol** for
-Teams personal chat, following the
+A Python **Microsoft Foundry hosted agent implementing Activity and Responses
+protocols** for Teams personal chat and read-only agent evaluations, following the
 [Foundry Copilot SDK Activity sample](https://github.com/microsoft-foundry/foundry-samples/tree/main/samples/python/hosted-agents/bring-your-own/activity/github-copilot).
 
 The application implements owned incident reads, policy-gated creation/comments/
@@ -11,6 +11,12 @@ It uses the supplied Foundry model through the Copilot SDK, not a GitHub model
 subscription. Shell/file tools, automatic config discovery, MCP tools, and
 permission approval are disabled; only explicitly registered service desk tools
 are exposed to the model.
+
+The Responses adapter runs the same agent and guarded tools, renders cards as
+readable text, and blocks every ServiceNow write. It requires an explicitly
+mapped authenticated Foundry identity. See [agent evaluations](evaluations/README.md#full-agent-responses-evaluations)
+for setup and scope. Version 35 contains the adapter; live Responses acceptance
+is still being verified.
 
 ## See it in Teams
 
@@ -42,9 +48,10 @@ and [cancelled change with no ServiceNow submission](demo-media/08-cancelled.png
 ## Overview
 
 This repository uses neutral **Customer** branding and the project/display names
-`customer-service-desk` / **Customer Service Desk**. The checked-in agent service
-also uses the backend name `customer-service-desk`. Existing installations with
-different backend or persistence names require a deliberate migration.
+`customer-service-desk` / **Customer Service Desk**. The deployment binding retains
+the existing backend name `dupont-service-desk` so updates preserve the installed
+Teams bot identity and conversation state. Other installations must reconcile
+their backend and persistence names before deploying; renaming requires a deliberate migration.
 Configure your own Foundry project endpoint, model,
 Toolbox, tenant, ServiceNow instance, and managed secrets before deploying.
 Credentials, actual identity mappings, local deployment state, and generated
@@ -77,6 +84,12 @@ messages and rejects attempts to update them together. Card invokes acknowledge
 promptly, then use a fresh SDK continuation turn with the original authenticated
 claims and copied Activity. The original turn's connector is closed when the
 invoke handler returns and must not be reused for deferred delivery.
+Support choices, answers, and step outcomes replace the original question card
+with a compact plain-text receipt using the saved support title and selected label
+or answer (for example, "Printer troubleshooting. User selected Remote checks.").
+No logo, Adaptive Card, or extra model call is needed for this history.
+The next step appears as a new message. Failed continuations and stale clicks do
+not overwrite that record. Exact typed choices do not add a duplicate receipt.
 Model replies use completed Teams message activities. Choice and information
 questions use a single interactive card containing both the question and its
 controls, without a separate optionless "choose an option" instruction card.
@@ -87,10 +100,21 @@ Informational KB answers are exempt from this repair.
 Informational KB answers instead use
 one formatted Markdown message with actual source links;
 they do not get a KB-content card or an unrelated follow-up card.
-Live tests encountered HTTP 400 from the SDK's channel-streaming final
-envelope, including without attachments, so that optional channel-streaming
-path is not used. Copilot's internal event streaming and automatic context
-compaction are unchanged.
+Model-led personal-chat messages send native Teams informative updates such as
+checking incidents, searching support articles, and preparing the next step.
+Updates are short, deduplicated, and rate-limited; they do not post separate
+chat messages or expose model reasoning, tool arguments, or internal skill names.
+The completed card or sourced Markdown answer closes the informative stream.
+Card invokes and Submit fallbacks retain their existing acknowledgment/continuation
+flow rather than opening a stream against a non-message activity.
+Historical live tests encountered HTTP 400 from the SDK's channel-streaming final
+envelope, including without attachments. Informative updates therefore use minimal
+Activity protocol metadata with the original user message ID, without the SDK's
+text-streaming wrapper or its extra entity defaults. Unsupported progress requests
+fall back to completed replies, and rejected streamed finals retry without stream
+metadata. This path still requires live acceptance with the configured Teams
+client and Foundry host. Token-by-token answer streaming remains disabled;
+Copilot's internal event streaming and automatic context compaction are unchanged.
 
 All cards share an original red **Customer** wordmark and a restrained masthead.
 The [high-resolution logo](assets/customer-logo.png) was rendered locally, not
@@ -422,6 +446,8 @@ the last row are model-led. Natural-language create always opens the richer
 prefilled form rather than interviewing for fields one by one or directly
 creating from model arguments. Even with review disabled, the employee must
 submit that form; the model request alone does not create the incident.
+Reporting an issue from an active troubleshooting case is also model-led so
+the form retains the conversation's symptoms, work impact, and attempted steps.
 To begin from chat rather than an already open incident, add one interaction
 for `/incident NUMBER`, or two for `/incidents` then its number. Each review
 edit/resubmission adds interactions; never count it as a successful write.
@@ -437,6 +463,16 @@ minutes, rather than invented category names. Impact/urgency use controlled
 choices. Optional fields are `reported_location`, `device`, `business_impact`,
 and `attempted_steps`. The server appends these as explicitly labeled context
 to the description, not arbitrary ServiceNow reference IDs.
+Before preparing a form, the model reads `get_incident_form_options` and uses
+current category/subcategory values. Prefilled classification, impact, and urgency
+are labeled as editable suggestions for review. Unknown locations, device names,
+and other unreported facts remain blank rather than being invented.
+When the instance also permits comments, the same reviewed description and
+additional context are included in an attributed initial customer-visible
+comment within the create request. This makes the details available in portal
+activity views that omit the description. If comments are disabled, the details
+remain in the description only; no comment is sent. Existing incidents are not
+backfilled automatically.
 The server sets the mapped `caller_id` and
 `contact_type=virtual_agent`; it does not accept arbitrary assignment or priority.
 Priority is instance-derived from impact/urgency and ServiceNow rules, not a
@@ -664,6 +700,10 @@ Teams personal chat -> Foundry Activity endpoint -> authenticated Activity ident
   -> Copilot SDK -> Toolbox MCP skill resources (progressive loading)
   -> deterministic Adaptive Cards and contextual continuation actions
 
+Authenticated project Responses API -> explicitly mapped Foundry platform identity
+  -> isolated evaluation conversation -> same Copilot agent and read-only tool view
+  -> readable card content/citations -> Responses JSON or SSE
+
 Foundry session $HOME: persisted Copilot sessions
 Foundry durable state store: reviewed drafts, write receipts, case progress
 Existing Key Vault: integration credentials, temporary user mapping, instance policy
@@ -722,7 +762,7 @@ The image pre-stages the Copilot SDK runtime during build. Nothing is installed
 by the model at runtime. `uv.lock` fixes Python dependencies.
 
 Copy `.env.example` to `.env` and replace the non-secret placeholders. Running
-`uv run service-desk` starts the SDK's health and Activity endpoints. **Real
+`uv run service-desk` starts the SDK's health, Activity, and Responses endpoints. **Real
 ticket access intentionally fails closed outside a Foundry-hosted request with
 caller context.** Do not expose a local development endpoint publicly or fake
 platform headers to bypass this guard. Use synthetic unit fixtures for local
@@ -754,7 +794,11 @@ not through Teams or the model:
 - Credentials secret: JSON object with `username` and `password`.
 - Identity-map secret: JSON array matching
   [`config/identity-map.example.json`](config/identity-map.example.json).
-  All included identifiers are synthetic.
+  All included identifiers are synthetic. Optional `foundry_user_id` enables
+  read-only Responses evaluations for that platform identity; omit it for
+  Teams-only users. It is an opaque Foundry partition key, not necessarily the
+  Entra `object_id`. Only authenticated platform context selects this mapping,
+  never a request's `user`, metadata, or prompt.
 - Policy secret: JSON matching
   [`config/service-now.example.json`](config/service-now.example.json).
 
@@ -1054,10 +1098,10 @@ reads remain available.
 no model deployments to provision. Do not run the original sample's provisioning
 flow unchanged.
 
-**A source rebrand is not a resource migration.** The checked-in manifest uses
-`customer-service-desk` for both the project and literal backend agent name,
-with display name **Customer Service Desk**. Deploy the full current source
-package and packaged runtime logo together.
+**A source rebrand is not a resource migration.** The checked-in deployment uses
+project name `customer-service-desk`, preserves the existing backend agent name
+`dupont-service-desk`, and displays **Customer Service Desk**. Deploy the full
+current source package and packaged runtime logo together.
 For a new installation, the defaults are:
 
 - `DESK_STATE_STORE_NAME=customer-service-desk-v1`

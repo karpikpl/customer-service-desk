@@ -4,6 +4,166 @@ This read-only harness compares ways of supplying ServiceNow knowledge to an
 answering model, rather than adding an extra LLM stage on faith. It does not
 change the deployed agent.
 
+## Full-agent Responses evaluations
+
+The agent now serves Activity and Responses through one composed Foundry SDK
+host. Responses invokes the same `DeskAgent`, registered tools, skill catalog,
+and caller-owned incident/knowledge reads as Teams. Cards become readable text
+with option labels and source links; private action/confirmation payloads are
+never returned. JSON and SSE are supported; SSE emits the completed answer,
+not incremental Copilot tokens or Teams progress notifications.
+
+This adapter is **read-only for ServiceNow**, even when the Teams write policy
+is permissive or `DESK_REQUIRE_WRITE_CONFIRMATION=false`. A separate policy view
+disables incident changes, and an HTTP-boundary guard rejects every non-GET
+request. The Teams policy is not modified. Foundry/Copilot conversation state
+and normal telemetry can still be persisted; `store=false` disables Responses
+record storage, not all application state.
+
+Before a live run:
+
+1. Deploy a version containing this adapter. Version 35 is deployed and active;
+   full hosted Responses acceptance is still pending.
+2. Authenticate as an authorized test principal in the configured project tenant.
+   Have an operator add its exact platform-provided `user_id` to the server-owned
+   identity-map secret as `foundry_user_id` alongside its existing tenant, Entra
+   object, and ServiceNow caller mapping. The value is opaque; do not assume it
+   equals an Entra UUID or derive it from request metadata. Unmapped users fail
+   closed. Do not manufacture platform headers or use a shared employee identity.
+3. Use the authenticated **agent endpoint** Responses API. Live verification
+   established that Foundry rejects project-level `agent_reference` requests for
+   hosted agents with HTTP 400. The endpoint must enable both `activity` and
+   `responses`; the user approved adding Responses while retaining
+   `BotServiceRbac` and existing permissions. Do not silently add an `Entra`
+   authorization scheme if this configuration rejects the evaluation identity.
+
+Current live status: version 35 reaches the Responses handler, but the test caller
+is rejected by the explicit identity-mapping guard. The WireGuard VM was started
+and private vault connectivity is working. The authenticated evaluation login
+does not match any existing Teams identity, so its mapping was left unchanged
+pending an explicit caller choice or sign-in as a mapped user. Public vault
+access remains disabled. No ServiceNow writes were performed.
+
+Example in a separate evaluation environment using `azure-ai-projects>=2.3.0`
+and `azure-identity` (the runtime does not need the Projects SDK):
+
+```python
+import os
+from azure.ai.projects import AIProjectClient
+from azure.identity import AzureCliCredential
+
+with (
+    AzureCliCredential(tenant_id=os.environ["DESK_TENANT_ID"]) as credential,
+    AIProjectClient(
+        endpoint=os.environ["FOUNDRY_PROJECT_ENDPOINT"],
+        credential=credential,
+        allow_preview=True,
+    ) as project,
+    project.get_openai_client(agent_name="dupont-service-desk") as client,
+):
+    response = client.responses.create(
+        input="Show my active incidents and explain their current status.",
+        store=False,
+    )
+    assert response.status == "completed", response.error
+    print(response.output_text)
+```
+
+The endpoint's existing `@latest` selector routes to the current version. Do not
+specify a model to bypass the agent. This uses the documented
+[hosted-agent endpoint client](https://github.com/Azure/azure-sdk-for-python/blob/main/sdk/ai/azure-ai-projects/samples/hosted_agents/sample_create_hosted_agent_from_image.py).
+Live runs incur model charges and use real authorized
+ServiceNow GET requests; use synthetic evaluation cases and protect outputs.
+
+Send one user text message (1-8,000 characters) per turn. Caller-supplied
+instructions, tools, prompts, and structured input overrides are rejected;
+files, images, system/developer/assistant input, and tool outputs are unsupported.
+Do not replay transcript messages: the same agent keeps its own history.
+For sequential multi-turn cases, use `store=True`, reuse the actual Foundry
+session ID supplied by the platform, and pass the preceding `previous_response_id`.
+Do not invent a session ID. Consecutive `azd ai agent invoke` calls reuse their
+managed session; `--new-session --new-conversation` starts a fresh case.
+Start an independent chain for
+each new case; forks are not independent snapshots of the agent's case state.
+Exact typed option IDs/labels use the existing choice dispatcher. Failures are
+Responses failures, not successful assistant answers containing error text.
+
+This evaluates the actual conversational/tool path and caller-scoped state, not
+Teams rendering, slash-command routing, feedback handlers, attachment support,
+or incident-write journeys. It is separate from the KB packaging benchmark and
+Decision-1 spike below. It does not resolve Decision-1's live authorization
+failure or enable the broader planned architecture.
+
+## Separate Decision-1 integration spike
+
+The opt-in suite in `tests/integration/test_decision_api.py` tests the real
+Microsoft-Decision-1 API, **not** the conversational model or the KB harness below.
+It is not connected to the agent runtime and executes no ServiceNow, SharePoint,
+or agent tools.
+
+Configure these separate settings in `.env` or the process environment:
+
+```dotenv
+DESK_DECISION_ENDPOINT=https://ACCOUNT.services.ai.azure.com
+DESK_DECISION_DEPLOYMENT=service-desk-decision-1
+DESK_DECISION_TENANT_ID=YOUR_APPROVED_DEPLOYMENT_TENANT_UUID
+```
+
+Use the resource origin, not a project URL or a Responses/chat endpoint. The
+suite uses tenant-scoped `AzureCliCredential` and the Cognitive Services token
+audience. The main `AZURE_AI_MODEL_DEPLOYMENT_NAME` is never substituted.
+
+```bash
+uv run pytest tests/test_decision_contract.py -q
+uv run pytest tests/integration/test_decision_api.py \
+  --run-decision-integration -q -s
+```
+
+Normal test runs skip live scoring. Explicit opt-in with missing configuration,
+unavailable authentication, or an API error **fails**, rather than skipping.
+The live run is billable and bounded to eight synthetic requests, without
+automatic retries. Related questions share one request; the criticality-order
+check reuses results in memory within the run and also works when selected alone.
+
+Cases cover hardware/software/mixed/unknown evidence, local/remote preferences,
+permitted next actions, affected scope, and minor/team-wide/organization-wide
+impact. Unknown scope is not forced into a severity score. No choices execute
+tools or change incident priority. The binary probability boundary is only a
+smoke assertion, not a calibrated automation threshold.
+
+The contract checks typed `choice`, `noul`, and `score` answers, exact question
+and probability labels, finite normalized probabilities, and the zero-based
+probability-weighted score mean (including fractional values). Probability sums
+and means allow `0.001` rounding tolerance. The response identifies the underlying
+Decision-1 model, which need not equal the deployment name. Each case prints
+HTTP latency (excluding token acquisition) and returned token usage; these small
+samples are not calibration evidence, production acceptance, or a latency SLA.
+
+`azure.yaml` declares `Microsoft-Decision-1`, version `1`, capacity `20`, using
+`DataZoneStandard` (20 requests/minute and 20,000 tokens/minute for the test burst).
+The initial provision preview was blocked by the resource-group model policy.
+With explicit user approval, its `allowedModels` parameter was changed to
+`["Microsoft-Decision-1,1"]`, retaining deny enforcement and all other model
+restrictions. The next azd preview showed only one new model deployment, and
+`azd provision` created it successfully; the agent was not redeployed.
+
+**Live verification is not successful:** inference returns HTTP 401,
+`PermissionDenied: Principal does not have access to API/Operation.` With explicit
+user approval, the CLI identity was granted **Cognitive Services User** on this
+Foundry resource only. The decision endpoint still denies the request more than
+six minutes after that grant, with both Cognitive Services and Foundry audiences.
+The same identity successfully reads `/openai/v1/models` on the resource, which
+narrows the problem but does not prove Decision-1 inference access works.
+Local-key authentication remains disabled. No additional privileges or alternate
+model were used. This requires further Azure-side investigation before the
+broader runtime integration; passing mocked tests are not live-model acceptance.
+
+API reference:
+[Microsoft-Decision-1](https://learn.microsoft.com/en-us/azure/foundry/foundry-models/how-to/use-foundry-models-microsoft-decision).
+Response field names were cross-checked against the
+[TypeSafe SDK wire schema](https://github.com/typesafe-ai/typesafe-sdk-python/blob/f36e68549ceca3191e5791e5f99ea1baa1a258b5/src/typesafe_sdk/_schemas/models.py).
+The SDK is not installed or required.
+
 ## What is compared
 
 | Variant | Evidence supplied to answering model | Answer-pipeline model calls |

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -31,6 +32,26 @@ from service_desk.state import State
 from service_desk.toolbox import SkillCatalog, ToolboxError
 
 
+def _changes_shared_work(step: str) -> bool:
+    for action in re.finditer(
+        r"\b(?:cancel|delete|remove|clear)\s+all\s+(?:\w+\s+){0,3}(?:documents|jobs)\b"
+        r"|\b(?:empty|clear)\s+(?:the\s+)?(?:entire\s+|whole\s+)?print(?:er)?\s+queue\b",
+        step,
+        re.IGNORECASE,
+    ):
+        prohibition = re.search(
+            r"(?:^|[.!?;\n])\s*[-*`_]*\s*"
+            r"(?:do not|don['\u2019]t|never|avoid)\s+"
+            r"(?:(?:use|using|choose|choosing|select|selecting|click|clicking)(?:\s+on)?\s+)?"
+            r"[\"'`\u2018\u2019\u201c\u201d*_]*\s*$",
+            step[: action.start()],
+            re.IGNORECASE,
+        )
+        if not prohibition:
+            return True
+    return False
+
+
 class ListParams(Model):
     page: int = Field(default=0, ge=0, le=1000)
 
@@ -44,15 +65,17 @@ class SearchParams(Model):
         min_length=2,
         max_length=120,
         description=(
-            "A short contiguous article-title fragment, such as 'printer' or 'Outlook'. "
+            "A short contiguous article-title fragment matching the issue. "
             "This is literal title matching, not full-text or keyword-AND search. "
-            "Do not combine alternative paths such as 'remote in place' in one query."
+            "Start with the subject term; an empty multiword match is retried once "
+            "using its first word. Users do not need to know exact article titles. "
+            "Do not combine alternative procedures in one query."
         ),
     )
 
 
 class SkillParams(Model):
-    name: str = Field(pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$", max_length=64)
+    name: Literal["general-support"]
     start_new_case: bool = False
 
 
@@ -60,7 +83,23 @@ class StepParams(Model):
     title: str = Field(min_length=1, max_length=120)
     step: str = Field(min_length=1, max_length=2000)
     summary: str = Field(min_length=1, max_length=4000)
-    interaction: Literal["outcome", "information"] = "outcome"
+    interaction: Literal["outcome", "information"] = Field(
+        default="outcome",
+        description=(
+            "information collects an observation or missing fact; outcome records whether "
+            "one safe attempted action helped. Never use outcome labels as yes/no answers."
+        ),
+    )
+    requested_fact: Literal["", "device"] = Field(
+        default="",
+        description="Set device when the information question asks for the device/printer name.",
+    )
+
+    @model_validator(mode="after")
+    def fact_requires_information(self) -> StepParams:
+        if self.requested_fact and self.interaction != "information":
+            raise ValueError("A requested fact requires interaction=information.")
+        return self
 
 
 class OptionsParams(Model):
@@ -95,6 +134,7 @@ class ToolContext:
     knowledge_searched: bool = False
     knowledge_sources: list[KnowledgeSource] = field(default_factory=list)
     request_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    selection_text: str = ""
 
     @property
     def portal_url(self) -> str:
@@ -106,7 +146,24 @@ class ToolContext:
 
     async def active_case(self) -> CaseProgress | None:
         item = await self.state.get(self.case_key)
-        return CaseProgress.model_validate(item.value) if item and item.value else None
+        if not item or not item.value:
+            return None
+        progress = CaseProgress.model_validate(item.value)
+        if progress.skill_name and (
+            progress.skill_name != "general-support" or item.value.get("workflow_version", 0) < 1
+        ):
+            progress = progress.model_copy(
+                update={
+                    "workflow_version": 1,
+                    "skill_name": "general-support",
+                    "skill_content": "",
+                    "skill_digest": "",
+                    "step_token": uuid.uuid4().hex,
+                    "options": [],
+                }
+            )
+            await self.state.replace(self.case_key, progress.model_dump(), item.etag)
+        return progress
 
     async def save_case(self, progress: CaseProgress) -> None:
         item = await self.state.get(self.case_key)
@@ -115,10 +172,25 @@ class ToolContext:
         else:
             await self.state.create(self.case_key, progress.model_dump())
 
-    async def incident_form(self, request: DraftRequest | None = None) -> cards.Card:
+    async def incident_form(
+        self, request: DraftRequest | None = None, *, prefill_case: bool = False
+    ) -> cards.Card:
         if not self.snow.policy.allow_create:
             raise DeskError("Incident creation is not enabled for this ServiceNow instance.")
+        progress = await self.active_case() if prefill_case else None
+        if progress and progress.device and (request is None or not request.device):
+            request = (request or DraftRequest(operation="create")).model_copy(
+                update={"device": progress.device}
+            )
         classifications = await self.snow.incident_classifications()
+        if request and (request.category or request.subcategory):
+            classification = request.category + (
+                ":" + request.subcategory if request.subcategory else ""
+            )
+            if classification not in classifications:
+                raise DeskError(
+                    "Choose a current category and subcategory from get_incident_form_options."
+                )
         return cards.intake(
             request=request,
             classifications=classifications,
@@ -172,6 +244,31 @@ def _tool(
 
 
 def build_tools(context: ToolContext) -> list[Tool]:
+    async def form_options(_params: Model) -> Any:
+        if not context.snow.policy.allow_create:
+            raise DeskError("Incident creation is not enabled for this ServiceNow instance.")
+        classifications = await context.snow.incident_classifications()
+        return {
+            "classifications": [
+                {
+                    "category": key.partition(":")[0],
+                    "subcategory": key.partition(":")[2],
+                    "label": label,
+                }
+                for key, label in classifications.items()
+            ],
+            "impact": {
+                "3": "Low - one person",
+                "2": "Medium - team",
+                "1": "High - widespread",
+            },
+            "urgency": {
+                "3": "Low - can continue working",
+                "2": "Medium - workaround available",
+                "1": "High - blocked, no workaround",
+            },
+        }
+
     async def list_incidents(params: ListParams) -> Any:
         items = await context.snow.list_incidents(context.principal, params.page)
         context.outbox.append(cards.incidents(items, params.page))
@@ -199,7 +296,7 @@ def build_tools(context: ToolContext) -> list[Tool]:
 
     async def prepare(params: DraftRequest) -> Any:
         if params.operation == "create":
-            context.outbox.append(await context.incident_form(params))
+            context.outbox.append(await context.incident_form(params, prefill_case=True))
             return {
                 "status": "intake_required",
                 "message": "The prefilled incident form is ready. Wait for its submission.",
@@ -227,6 +324,10 @@ def build_tools(context: ToolContext) -> list[Tool]:
         progress = await context.active_case() or CaseProgress()
         try:
             results = await context.snow.search_knowledge(params.query)
+            words = params.query.split()
+            if not results and len(words) > 1 and len(words[0]) >= 2:
+                telemetry.count("knowledge_query_refinements")
+                results = await context.snow.search_knowledge(words[0])
         except DeskError:
             await context.save_case(
                 progress.model_copy(
@@ -251,7 +352,7 @@ def build_tools(context: ToolContext) -> list[Tool]:
 
     async def load_skill(params: SkillParams) -> Any:
         existing = await context.active_case()
-        if existing and existing.skill_name and not params.start_new_case:
+        if existing and existing.skill_content and not params.start_new_case:
             if existing.skill_name != params.name:
                 raise DeskError("Finish or reset the current case before starting another skill.")
             return {
@@ -290,6 +391,19 @@ def build_tools(context: ToolContext) -> list[Tool]:
         }
 
     async def show_step(params: StepParams) -> Any:
+        if params.interaction == "outcome" and re.search(
+            r"\b(?:that worked|still not working)\b", params.step, re.IGNORECASE
+        ):
+            raise DeskError(
+                "The card supplies outcome labels. Do not repeat or redefine them in the step. "
+                "Use interaction=information or show_case_options for diagnostic observations "
+                "and yes/no answers; outcome means the attempted action helped or did not help."
+            )
+        if _changes_shared_work(params.step):
+            raise DeskError(
+                "Do not cancel or clear shared work. Limit any supported action to the "
+                "user's own individual item; otherwise collect an observation or escalate."
+            )
         progress = await context.active_case() or CaseProgress()
         if params.interaction == "outcome" and not progress.skill_name:
             raise DeskError("Load the relevant Toolbox case skill before offering a managed step.")
@@ -302,11 +416,13 @@ def build_tools(context: ToolContext) -> list[Tool]:
             )
         updated = progress.model_copy(
             update={
+                "title": params.title,
                 "summary": params.summary,
                 "step": params.step,
                 "step_token": uuid.uuid4().hex,
                 "outcome": "",
                 "interaction": params.interaction,
+                "requested_fact": params.requested_fact,
             }
         )
         await context.save_case(updated)
@@ -338,6 +454,7 @@ def build_tools(context: ToolContext) -> list[Tool]:
         progress = await context.active_case() or CaseProgress()
         updated = progress.model_copy(
             update={
+                "title": params.title,
                 "summary": params.summary,
                 "step": params.question,
                 "step_token": uuid.uuid4().hex,
@@ -345,6 +462,7 @@ def build_tools(context: ToolContext) -> list[Tool]:
                 "options": params.options,
                 "selected_option": None,
                 "interaction": "choice",
+                "requested_fact": "",
             }
         )
         await context.save_case(updated)
@@ -375,7 +493,7 @@ def build_tools(context: ToolContext) -> list[Tool]:
         _tool(
             "record_user_feedback",
             "Record feedback about the assistant, its responses/cards, or support experience. "
-            "Not for printer symptoms or troubleshooting outcomes. Classify the rating only; "
+            "Not for issue symptoms or troubleshooting outcomes. Classify the rating only; "
             "the host captures the actual CURRENT user message, not model-written text. "
             "Does not post a ServiceNow comment or advance a case.",
             FeedbackParams,
@@ -394,8 +512,19 @@ def build_tools(context: ToolContext) -> list[Tool]:
             get_incident,
         ),
         _tool(
+            "get_incident_form_options",
+            "Read current incident categories/subcategories and impact/urgency meanings before "
+            "prefilling a new incident form. Use only returned classification combinations. "
+            "This is read-only and does not create an incident.",
+            Model,
+            form_options,
+        ),
+        _tool(
             "prepare_incident_change",
             "For create, display one prefilled incident form and wait for the user's submission. "
+            "First read get_incident_form_options. Include known issue details and attempted "
+            "steps, a valid category/subcategory, and context-based impact/urgency suggestions. "
+            "Unknown facts must remain blank; all prefilled choices remain editable. "
             "For an explicitly requested comment, resolution, or reopening, use the configured "
             "write mode: review first when required, or submit directly when disabled. "
             "Never call this for hypothetical changes or without the user's request.",
@@ -415,7 +544,7 @@ def build_tools(context: ToolContext) -> list[Tool]:
         ),
         _tool(
             "load_case_skill",
-            "Load an advertised Toolbox skill before following its procedure. "
+            "Load general-support, the sole generic support workflow. "
             "For an explicitly different issue, start_new_case=true replaces the old "
             "troubleshooting case, not any incident or pending ticket review.",
             SkillParams,
@@ -424,7 +553,7 @@ def build_tools(context: ToolContext) -> list[Tool]:
         _tool(
             "show_case_options",
             "Display two or three clickable choices for ANY support decision, including "
-            "ticket follow-up versus triage, email clients, and troubleshooting paths. "
+            "ticket follow-up versus triage and knowledge-grounded next actions. "
             "No skill is required just to offer choices. Use this instead of asking users "
             "to reply 1, 2, or 3. Save accurate context and wait for a selection. "
             "Selection does not authorize or execute a ticket change.",
@@ -436,9 +565,12 @@ def build_tools(context: ToolContext) -> list[Tool]:
             "show_case_step",
             "Save context and display one question or troubleshooting check. "
             "Use interaction=information for missing facts: a text field with Continue / "
-            "I don't know. Use interaction=outcome only for a check the user can try: "
+            "I don't know. Set requested_fact=device when asking for a device/printer name. "
+            "Diagnostic observations and yes/no answers are information, not outcomes. "
+            "Use interaction=outcome only for a safe action the user can try: "
             "That worked / Still not working. Outcome checks require a loaded skill "
-            "and an approved-knowledge search attempt first.",
+            "and an approved-knowledge search attempt first. The card supplies button labels; "
+            "do not repeat or redefine them in step text. Never clear or cancel shared work.",
             StepParams,
             show_step,
             terminal=True,
@@ -450,5 +582,5 @@ class IncidentSearchParams(ListParams):
     query: str = Field(
         min_length=2,
         max_length=120,
-        description="A short title fragment, such as printer, VPN, or email.",
+        description="A short incident-title fragment matching the user's issue.",
     )

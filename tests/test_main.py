@@ -36,9 +36,17 @@ class FakeApp:
 class FakeHost:
     def __init__(self):
         self.agent_app = FakeApp()
+        self.middleware = []
+
+    def add_middleware(self, middleware, **kwargs):
+        self.middleware.append((middleware, kwargs))
 
     def shutdown_handler(self, function):
         self.shutdown = function
+        return function
+
+    def response_handler(self, function):
+        self.respond = function
         return function
 
 
@@ -58,7 +66,7 @@ def compose(monkeypatch, context):
         feedback=SimpleNamespace(record=Mock()),
     )
     monkeypatch.setattr("service_desk.main.Runtime", lambda _: runtime)
-    monkeypatch.setattr("service_desk.main.ActivityAgentServerHost", FakeHost)
+    monkeypatch.setattr("service_desk.main.DeskServerHost", FakeHost)
     return create_host(Settings(**settings_values())), runtime
 
 
@@ -87,6 +95,38 @@ async def test_model_reply_and_cards_do_not_depend_on_teams_streaming(
     card = cards.troubleshooting("Printing", "Check the selected printer.", token="a" * 32)
     context.outbox.append(card)
     host, _ = compose(monkeypatch, context)
+    turn = SimpleNamespace(
+        activity=Activity.model_validate(activity),
+        send_activity=AsyncMock(),
+    )
+    await host.agent_app.handlers["message"](turn, None)
+    turn.send_activity.assert_awaited_once()
+    message = turn.send_activity.call_args.args[0]
+    assert message.text is None
+    assert message.attachments[0].content == card
+
+
+@pytest.mark.parametrize("result", ["list", "search", "empty", "detail"])
+async def test_incident_result_card_does_not_repeat_the_model_summary(
+    monkeypatch, snow, memory, principal, activity, result
+):
+    context = ToolContext(principal, snow, memory, Actions(snow, memory), Mock(), "call")
+    items = await snow.list_incidents(principal, 0)
+    if result == "detail":
+        card = cards.detail(items[0], snow.policy, context.portal_url)
+    else:
+        card = cards.incidents(
+            [] if result == "empty" else items,
+            0,
+            query="printer" if result == "search" else "",
+        )
+    host, runtime = compose(monkeypatch, context)
+
+    async def ask(tool_context, _prompt):
+        tool_context.outbox.append(card)
+        yield "final", "Here are your incidents. Tell me which incident you want to open."
+
+    runtime.agent.ask = ask
     turn = SimpleNamespace(
         activity=Activity.model_validate(activity),
         send_activity=AsyncMock(),
@@ -184,7 +224,7 @@ async def test_typed_option_is_dispatched_before_model_continuation(
     context = ToolContext(principal, snow, memory, Actions(snow, memory), Mock(), "call")
     await context.save_case(
         CaseProgress(
-            skill_name="printer-troubleshooting",
+            skill_name="general-support",
             skill_digest="pinned",
             skill_content="Routing procedure",
             options=[
@@ -211,6 +251,160 @@ async def test_typed_option_is_dispatched_before_model_continuation(
     assert "selected a saved support option" in prompts[0]
     assert "remote" in prompts[0]
     assert requests == []
+    assert turn.send_activity.await_count == 2
+    assert "Your response" not in str(turn.send_activity.call_args_list)
+
+
+async def test_typed_followup_supersedes_choices_before_teams_model_continuation(
+    monkeypatch, snow, memory, principal, activity, requests
+):
+    context = ToolContext(principal, snow, memory, Actions(snow, memory), Mock(), "call")
+    progress = CaseProgress(
+        summary="The user's own document is paused.",
+        device="Office Printer FR123123",
+        options=[CaseOption(id="done", label="I'm all set")],
+        interaction="choice",
+    )
+    await context.save_case(progress)
+    host, runtime = compose(monkeypatch, context)
+
+    async def ask(tool_context, prompt):
+        saved = await tool_context.active_case()
+        assert saved.options == []
+        assert saved.step_token != progress.step_token
+        assert saved.device == progress.device
+        assert prompt == "My document got stuck again."
+        yield "final", "Only work with your own document."
+
+    runtime.agent.ask = ask
+    activity["text"] = "My document got stuck again."
+    turn = SimpleNamespace(activity=Activity.model_validate(activity), send_activity=AsyncMock())
+    await host.agent_app.handlers["message"](turn, None)
+    assert "Only work with your own document." in str(turn.send_activity.call_args_list)
+    assert requests == []
+
+
+@pytest.mark.parametrize(
+    ("verb", "selection", "label"),
+    [
+        ("case_option", "Remote checks", "User selected"),
+        ("case_answer", "Paper jam", "User answered"),
+        ("case_unknown", "I don't know", "User answered"),
+        ("case_worked", "That worked", "User selected"),
+        ("case_failed", "Still not working", "User selected"),
+    ],
+)
+@pytest.mark.parametrize("invoke", [False, True])
+@pytest.mark.parametrize("model_failure", [False, True])
+async def test_case_response_preserves_selection_and_posts_next_card(
+    monkeypatch, snow, memory, principal, activity, verb, selection, label, invoke, model_failure
+):
+    context = ToolContext(principal, snow, memory, Actions(snow, memory), Mock(), "call")
+    question = "Which troubleshooting path would you like?"
+    await context.save_case(
+        CaseProgress(
+            title="Printer Troubleshooting",
+            step=question,
+            step_token="c" * 32,
+            interaction=(
+                "choice"
+                if verb == "case_option"
+                else "information"
+                if verb in ("case_answer", "case_unknown")
+                else "outcome"
+            ),
+            options=(
+                [
+                    CaseOption(id="local", label="Local checks"),
+                    CaseOption(id="remote", label="Remote checks"),
+                ]
+                if verb == "case_option"
+                else []
+            ),
+        )
+    )
+    host, runtime = compose(monkeypatch, context)
+    next_card = cards.case_question("Printer checks", "What error do you see?", "d" * 32)
+    payload = {"verb": verb, "case_token": "c" * 32}
+    if verb == "case_option":
+        payload["option_id"] = "remote"
+    elif verb == "case_answer":
+        payload["case_answer"] = selection
+    activity.update(text="", value=payload, replyToId="choice-card")
+    if invoke:
+        activity.update(
+            type="invoke",
+            name="adaptiveCard/action",
+            value={
+                "action": {
+                    "verb": verb,
+                    "data": payload,
+                }
+            },
+        )
+    delivery = SimpleNamespace(
+        activity=Activity.model_validate(activity),
+        send_activity=AsyncMock(return_value=SimpleNamespace(id="next-card")),
+        update_activity=AsyncMock(),
+    )
+
+    async def ask(tool_context, _prompt):
+        delivery.update_activity.assert_awaited_once()
+        yield "progress", "Reviewing your request..."
+        if model_failure:
+            raise DeskError("The next step is temporarily unavailable.")
+        tool_context.outbox.append(next_card)
+        yield "final", "Continue with the next question."
+
+    runtime.agent.ask = ask
+
+    async def continue_conversation(_identity, _activity, callback):
+        await callback(delivery)
+
+    turn = (
+        SimpleNamespace(
+            activity=Activity.model_validate(activity),
+            send_activity=AsyncMock(),
+            identity=Mock(),
+            adapter=SimpleNamespace(
+                continue_conversation_with_claims=AsyncMock(side_effect=continue_conversation)
+            ),
+        )
+        if invoke
+        else delivery
+    )
+
+    async def send():
+        await host.agent_app.handlers["invoke" if invoke else "message"](turn, None)
+        if invoke:
+            await asyncio.gather(*runtime.pending)
+            response = turn.send_activity.call_args.args[0].value.body
+            assert response["type"] == "application/vnd.microsoft.activity.message"
+
+    await send()
+    delivery.update_activity.assert_awaited_once()
+    receipt = delivery.update_activity.call_args.args[0]
+    assert receipt.id == "choice-card"
+    assert receipt.text == f"Printer Troubleshooting.\n{label} {selection}."
+    assert receipt.text_format == "plain"
+    assert receipt.attachments == []
+    assert receipt.model_dump(by_alias=True, exclude_none=True)["attachments"] == []
+    assert not receipt.entities
+    assert not receipt.channel_data
+    delivery.send_activity.assert_awaited_once()
+    next_message = delivery.send_activity.call_args.args[0]
+    assert next_message.id is None
+    assert next_message.attachments[0].content == (
+        cards.notice("Unable to continue", "The next step is temporarily unavailable.")
+        if model_failure
+        else next_card
+    )
+    await send()
+    delivery.update_activity.assert_awaited_once()
+    assert delivery.send_activity.await_count == 2
+    error_card = delivery.send_activity.call_args.args[0].attachments[0].content
+    assert error_card["body"][1]["text"] == "Unable to continue"
+    assert "outdated" in str(error_card)
 
 
 async def test_invoke_acknowledges_before_deferred_write_and_updates_card(
