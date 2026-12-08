@@ -1,0 +1,4 @@
+name: service-desk-iq-evaluation
+infra:
+  provider: bicep
+  path: infra

@@ -18,6 +18,10 @@ mapped authenticated Foundry identity. See [agent evaluations](evaluations/READM
 for setup and scope. Version 35 contains the adapter; live Responses acceptance
 is still being verified.
 
+Standalone [Foundry IQ evaluation](evaluations/foundry-iq/README.md) covers direct
+GPT-5.2/MCP retrieval without running the agent, the observed Retriever 1
+limitation, and the remaining ServiceNow/SharePoint access prerequisites.
+
 ## See it in Teams
 
 [Watch or download the narrated demo (1 min 55 sec, MP4)](https://github.com/karpikpl/customer-service-desk/raw/refs/heads/main/demo-media/customer-service-desk-demo.mp4).
