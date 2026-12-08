@@ -6,6 +6,7 @@
 .secrets.*
 !.env.example
 .azure
+**/.azure
 tests
 local-secrets
 config/identity-map.json

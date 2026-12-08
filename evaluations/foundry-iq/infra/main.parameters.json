@@ -4,6 +4,13 @@
   "parameters": {
     "environmentName": { "value": "${AZURE_ENV_NAME}" },
     "location": { "value": "${AZURE_LOCATION}" },
-    "principalId": { "value": "${AZURE_PRINCIPAL_ID}" }
+    "principalId": { "value": "${AZURE_PRINCIPAL_ID}" },
+    "deployKnowledgeAdapter": { "value": "${IQ_DEPLOY_KNOWLEDGE_ADAPTER=false}" },
+    "deployAdapterService": { "value": "${IQ_DEPLOY_ADAPTER_SERVICE=true}" },
+    "adapterImage": { "value": "${SERVICE_KNOWLEDGE_MCP_IMAGE_NAME=}" },
+    "snowUrl": { "value": "${IQ_SNOW_URL=}" },
+    "snowUsername": { "value": "${IQ_SNOW_USERNAME=}" },
+    "snowPassword": { "value": "${IQ_SNOW_PASSWORD=}" },
+    "knowledgeApiKey": { "value": "${IQ_MCP_API_KEY=}" }
   }
 }

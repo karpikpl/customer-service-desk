@@ -1,0 +1,42 @@
+<evaluation>
+  <qa_pair>
+    <question>An employee cannot visit the shared output device. Compare the available procedures and identify the article that permits checking the intended destination and the employee's own pending work without granting remote control. Return its KB number only.</question>
+    <answer>KB0010001</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>An employee is beside the device and sees a consumable warning. Compare the procedures and identify the one that says to record the warning and escalate rather than replace supplies or open panels. Return its KB number only.</question>
+    <answer>KB0010002</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Duplicate personal output requests are stuck, while other employees also use the destination. Which article permits agreeing to cancel only the employee's own request and explicitly forbids clearing shared work or restarting services? Return its KB number only.</question>
+    <answer>KB0010001</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Compare the available procedures for a destination-name mismatch. Which one instructs an employee already beside the equipment to compare the visible asset label with the intended destination and record the mismatch without changing configuration? Return its KB number only.</question>
+    <answer>KB0010002</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>An employee selected a virtual PDF destination and also wonders whether to install connectivity software. Which article covers correcting the application destination while limiting connectivity checks to an approved network or an already-configured workplace connection? Return its KB number only.</question>
+    <answer>KB0010001</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>The shared equipment displays a jam warning and somebody proposes opening a cover and power-cycling it. Which article requires observations and escalation instead, and also forbids touching cables or moving the device? Return its KB number only.</question>
+    <answer>KB0010002</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>An employee working from a computer cannot establish the equipment's condition. Which article distinguishes safely switching to an in-person observation path from escalating access, driver, connectivity, or hardware problems? Return its KB number only.</question>
+    <answer>KB0010001</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>The device looks ready, one harmless test was already requested, and other people's pages are nearby. Which procedure tells the employee to check only whether their own output arrived and not collect or disclose somebody else's pages? Return its KB number only.</question>
+    <answer>KB0010002</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>A personal pending job needs elevated rights to cancel. Compare the procedures and identify the one that requires stopping and contacting support instead of obtaining administrator access or clearing everyone else's work. Return its KB number only.</question>
+    <answer>KB0010001</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>An employee beside the equipment has not requested a test and wants to press unfamiliar controls repeatedly. Which article instead says to record the visible state, avoid guessing device-specific controls, and keep computer-side checks separate? Return its KB number only.</question>
+    <answer>KB0010002</answer>
+  </qa_pair>
+</evaluation>

@@ -9,13 +9,13 @@ dependencies = [
     "azure-identity>=1.25,<2",
     "azure-keyvault-secrets>=4.10,<5",
     "azure-monitor-opentelemetry-exporter>=1.0.0b58,<2",
-    "azure-storage-blob>=12.27,<13",
     "github-copilot-sdk==1.0.24",
     "httpx>=0.28,<1",
     "mcp>=1.26,<2",
     "opentelemetry-sdk>=1.45.1,<2",
     "pydantic>=2.12,<3",
     "pydantic-settings>=2.12,<3",
+    "uvicorn>=0.35,<1",
 ]
 
 [dependency-groups]

@@ -11,6 +11,8 @@ Live checks on December 8, 2026, using `2026-11-01-preview`:
 | --- | --- |
 | GPT-5.2 through the existing APIM deployment route | HTTP 200; no new model deployment |
 | IQ medium-effort retrieval from Microsoft Learn MCP | HTTP 200; model-planning and MCP activities, document evidence, three references |
+| IQ medium-effort retrieval from the authenticated ServiceNow adapter | HTTP 200; original URLs and numbers for KB0010001 and KB0010002, matching an independent Table API read |
+| Live ServiceNow adapter authentication and repeated calls | Health HTTP 200; unauthenticated MCP HTTP 401; only the knowledge-search tool advertised; repeated reads succeeded |
 | Retriever-1-only knowledge base with MCP and minimal effort | HTTP 400: the knowledge source does not support minimal retrieval reasoning effort |
 | Retriever-1-only knowledge base with medium effort | HTTP 400: reasoning efforts other than minimal are not supported |
 | Temporary knowledge bases and MCP source | Deleted after the checks |
@@ -21,13 +23,15 @@ requires low or medium reasoning, while a Retriever-1-only knowledge base
 supports minimal reasoning. Retrieval instructions do not remove this
 restriction. Use a supported external planner; this evaluation reused GPT-5.2.
 
-The public MCP result proves the IQ/planner/MCP path, **not** ServiceNow or
-SharePoint integration or production readiness.
+The checks prove the IQ/planner/MCP path for both public documentation and the
+configured ServiceNow knowledge integration. They do **not** prove SharePoint
+integration, delegated ServiceNow article ACLs, agent integration, or production
+readiness.
 
 | Actual source | Current prerequisite |
 | --- | --- |
-| ServiceNow | The application currently uses Table API, not MCP. The default native MCP URL redirected the existing integration credentials to `/session_timeout.do`. Configure native MCP authentication or approve a read-only knowledge adapter. |
-| SharePoint | The current Azure CLI Graph request returned HTTP 403. Confirm the site and provide delegated access with the required consent and tenant licensing/pay-as-you-go configuration. This does not establish that the tenant lacks SharePoint. |
+| ServiceNow | Native MCP redirected the existing credentials to `/session_timeout.do`. The approved read-only adapter now works through IQ; it preserves published/active filters and the integration account's visibility, not employee-specific ACLs. |
+| SharePoint | The original Graph site request returned HTTP 403. Requesting the required delegated scopes then reported an expired cached refresh token. Refresh the sign-in, confirm the site, and verify consent plus Copilot licensing or Retrieval API pay-as-you-go before claiming retrieval works. |
 | Existing private Function MCP | HTTP 403 from the evaluation environment; no public-access or network settings were changed. |
 
 ## Setup
@@ -36,6 +40,8 @@ Run commands from the repository root. Azure CLI and azd must be signed into
 the intended tenant/subscription. The Bicep template references reusable
 modules in the local `projects/otis/ai-foundry-config-testing` checkout; preserve
 that sibling layout or update the module references for your checkout.
+The optional adapter also references the local
+`projects/otis/call-center-voice-agent-accelerator` registry module.
 
 ```bash
 azd env new service-desk-iq-eval --cwd evaluations/foundry-iq \
@@ -52,8 +58,9 @@ endpoint is public but requires Entra authentication. It does not modify the
 agent deployment or existing private services.
 
 The current evaluation environment is `service-desk-iq-eval`, with resource group
-`rg-service-desk-iq-eval`. The Basic service remains provisioned and incurs
-charges until removed.
+`rg-service-desk-iq-eval`. It now also contains the optional Consumption Container
+App, its managed identity, a Basic container registry, and monitoring resources.
+Search and the registry remain provisioned and incur charges until removed.
 
 ## Run
 
@@ -69,9 +76,9 @@ uv run python evaluations/foundry-iq/smoke.py \
   --tenant <tenant-id>
 ```
 
-The script creates uniquely named evaluation objects, calls the public Learn
-MCP server using only `microsoft_docs_search`, checks source/tool attribution
-and document URLs, and verifies both Retriever-1 incompatibility cases.
+By default, the script creates uniquely named evaluation objects and calls the
+public Learn MCP server using only `microsoft_docs_search`. It checks source/tool
+attribution and document URLs and verifies both Retriever-1 incompatibility cases.
 It deletes its own objects in reverse dependency order, including on failure.
 It never enumerates or deletes other knowledge bases.
 
@@ -81,15 +88,77 @@ local configuration, and the connection is deleted afterwards. This is not a
 renewable production authentication design. If cleanup is interrupted, remove
 the run's temporary knowledge bases before removing its source.
 
+## Optional ServiceNow MCP adapter
+
+The adapter exposes only `servicenow_search_knowledge`, with bounded keyword
+input and at most three articles per call. There are no incident, device-control,
+or write tools. A strong API key is required before MCP requests are processed;
+health is the only unauthenticated route. Host and Origin validation remain
+enabled. Credentials are Container Apps secrets, not image build arguments.
+
+For a new deployment, provision the supporting resources before publishing the
+image. The registry disables admin and anonymous access; the app identity has
+`AcrPull`. No existing service firewall needs to be opened.
+
+```bash
+azd env set IQ_DEPLOY_KNOWLEDGE_ADAPTER true --cwd evaluations/foundry-iq
+azd env set IQ_DEPLOY_ADAPTER_SERVICE false --cwd evaluations/foundry-iq
+azd provision --cwd evaluations/foundry-iq --no-prompt
+azd publish knowledge-mcp --cwd evaluations/foundry-iq --no-prompt
+```
+
+Provide secrets only in the provisioning process environment. Do not put secret
+values in command arguments, Bicep files, committed configuration, or shell history.
+
+```bash
+mkdir -p local-secrets
+(umask 077; set -C; openssl rand -base64 48 > local-secrets/iq-mcp.key)
+export IQ_MCP_API_KEY="$(cat local-secrets/iq-mcp.key)"
+read -r -p 'ServiceNow integration username: ' IQ_SNOW_USERNAME
+read -r -s -p 'ServiceNow integration password: ' IQ_SNOW_PASSWORD
+printf '\n'
+export IQ_SNOW_USERNAME IQ_SNOW_PASSWORD
+export IQ_SNOW_URL='https://<instance>.service-now.com'
+azd env set IQ_DEPLOY_ADAPTER_SERVICE true --cwd evaluations/foundry-iq
+azd provision --cwd evaluations/foundry-iq --no-prompt
+unset IQ_SNOW_USERNAME IQ_SNOW_PASSWORD IQ_MCP_API_KEY
+```
+
+Repeat the secret-environment setup before reprovisioning the enabled app.
+Missing values fail template evaluation rather than replacing working secrets
+with empty values. Keep the key file private and retain it for evaluation calls.
+The adapter scales to zero when idle.
+
+To test IQ against it, append the following options to the earlier smoke command:
+
+```bash
+--mcp-url "$(azd env get-values --cwd evaluations/foundry-iq --output json \
+  | jq -r .KNOWLEDGE_MCP_ENDPOINT)" \
+--mcp-key-file local-secrets/iq-mcp.key \
+--snow-origin 'https://<instance>.service-now.com' \
+--expected-article KB0010001
+```
+
+Use an article independently confirmed in your instance. `--question` can replace
+the default printer scenario. The JSON report includes source article text;
+keep real-source reports local and out of Git. The source's API key is stored
+in write-only IQ headers only while the evaluation objects exist.
+
+`mcp_evaluation.xml` contains ten independently answerable, read-only consumer
+evaluation questions grounded in the two verified demo articles. These are a
+future consumer benchmark, not a claim that agent-based acceptance was run.
+
 ## Integration findings
 
 - The live preview retrieve action accepts `maxOutputSize`, not
   `maxOutputSizeInTokens`; the latter returned HTTP 400. The live `$metadata`
   action signature confirmed the accepted field.
-- With automatic MCP output parsing, Learn document JSON was nested in
-  `references[].sourceData.content`. Its citation was `contentUrl` inside that
-  JSON, not a top-level `citationUrl`. A ServiceNow adapter must define and test
-  its actual document contract before application integration.
+- Both Learn's automatic parsing and the adapter's JSON parsing returned document
+  JSON nested in `references[].sourceData.content`, without a top-level citation
+  URL. Learn uses nested `contentUrl`; the adapter uses nested `url`, `number`,
+  `title`, and `content`. Source attribution comes from `activitySource` and the
+  configured source/tool. Application parsers must handle this observed shape
+  before integration.
 - Extractive retrieval can return pruning warnings. These are output-budget
   warnings, not proof of a complete procedure or an exhaustive knowledge search.
 - Remote SharePoint requires a delegated user token. Never substitute the

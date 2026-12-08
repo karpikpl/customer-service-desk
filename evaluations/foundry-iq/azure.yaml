@@ -2,3 +2,11 @@ name: service-desk-iq-evaluation
 infra:
   provider: bicep
   path: infra
+services:
+  knowledge-mcp:
+    project: ../..
+    language: python
+    host: containerapp
+    docker:
+      path: evaluations/foundry-iq/Dockerfile
+      context: .
