@@ -31,7 +31,7 @@ readiness.
 | Actual source | Current prerequisite |
 | --- | --- |
 | ServiceNow | Native MCP redirected the existing credentials to `/session_timeout.do`. The approved read-only adapter now works through IQ; it preserves published/active filters and the integration account's visibility, not employee-specific ACLs. |
-| SharePoint | The original Graph site request returned HTTP 403. Requesting the required delegated scopes then reported an expired cached refresh token. Refresh the sign-in, confirm the site, and verify consent plus Copilot licensing or Retrieval API pay-as-you-go before claiming retrieval works. |
+| SharePoint | A tenant-owned public client now authenticates the test user: Graph identity verification, the root site, and the Copilot Retrieval API returned HTTP 200. The initial IT-support query returned zero hits. Relevant document evidence and retrieval through IQ remain unverified; Search must be in the SharePoint tenant. |
 | Existing private Function MCP | HTTP 403 from the evaluation environment; no public-access or network settings were changed. |
 
 ## Setup
@@ -87,6 +87,61 @@ bearer token in write-only IQ headers. The token is not printed or written to
 local configuration, and the connection is deleted afterwards. This is not a
 renewable production authentication design. If cleanup is interrupted, remove
 the run's temporary knowledge bases before removing its source.
+
+## Delegated SharePoint authentication
+
+Use a single-tenant app registration owned by the SharePoint tenant. Enable
+**Allow public client flows**, request delegated Graph `User.Read`,
+`Files.Read.All`, and `Sites.Read.All`, and do not create a client secret.
+Both Files and Sites permissions are required by the Copilot Retrieval API.
+Do not request these scopes through Azure CLI's first-party client: that
+returned AADSTS65002, which tenant-admin consent cannot fix.
+
+Run the standalone Graph check with the tenant-owned client ID:
+
+```bash
+uv run python -m service_desk.sharepoint_eval \
+  --tenant-id <sharepoint-tenant-id> \
+  --client-id <tenant-owned-public-client-id> \
+  --expected-user <test-user-upn> \
+  --question 'How do employees request help with workplace IT problems?'
+```
+
+Sign in as the expected user. The check rejects a different identity before
+requesting SharePoint data. It keeps tokens in memory, does not follow redirects,
+and reports status codes and citation URLs without printing document contents
+or tokens. Exit code zero means the Retrieval API accepted the request; an
+empty result does not prove that a relevant procedure is accessible.
+
+If user consent is blocked, an Entra admin can approve the app for just the
+test user. Use a normal Azure CLI management sign-in in an isolated
+`AZURE_CONFIG_DIR`, without requesting Files/Sites scopes. Ensure the app's
+enterprise-application service principal exists before granting consent
+(`az ad sp create --id "$CLIENT_ID"` creates one if absent).
+
+```bash
+CLIENT_SP_ID="$(az ad sp show --id "$CLIENT_ID" --query id -o tsv)"
+GRAPH_SP_ID="$(az ad sp show \
+  --id 00000003-0000-0000-c000-000000000000 --query id -o tsv)"
+TEST_USER_ID="$(az ad user show --id "$TEST_USER_UPN" --query id -o tsv)"
+az ad app permission grant --id "$CLIENT_SP_ID" --api "$GRAPH_SP_ID" \
+  --consent-type Principal --principal-id "$TEST_USER_ID" \
+  --scope 'User.Read Files.Read.All Sites.Read.All openid profile offline_access'
+az ad app permission list-grants --id "$CLIENT_ID" \
+  --query '[].{consentType:consentType,principalId:principalId,scope:scope}'
+```
+
+The extra OIDC scopes are standard sign-in scopes requested by MSAL. Verify
+`consentType` is `Principal` and `principalId` is the intended test user.
+Do not use the command's default `AllPrincipals` or grant tenant-wide consent
+for this test. Close the isolated admin session after verification, then sign
+in through the test app as the expected user.
+
+The live check returned HTTP 200 for `/me`, `/sites/root`, and
+`/copilot/retrieval`, with zero hits for the initial question. The existing IQ
+evaluation deployment remains in its original tenant. These results establish
+delegated API access, not SharePoint evidence retrieval through IQ or agent
+acceptance. No agent was invoked.
 
 ## Optional ServiceNow MCP adapter
 
@@ -177,3 +232,5 @@ azd down --cwd evaluations/foundry-iq
 - [MCP knowledge sources](https://learn.microsoft.com/azure/search/agentic-knowledge-source-how-to-mcp-server)
 - [Remote SharePoint knowledge sources](https://learn.microsoft.com/azure/search/agentic-knowledge-source-how-to-sharepoint-remote)
 - [Knowledge-base models and APIM connections](https://learn.microsoft.com/azure/search/agentic-retrieval-how-to-create-knowledge-base)
+- [Copilot Retrieval API](https://learn.microsoft.com/microsoft-365/copilot/extensibility/api/ai-services/retrieval/copilotroot-retrieval)
+- [Consent on behalf of one user](https://learn.microsoft.com/entra/identity/enterprise-apps/grant-consent-single-user)
